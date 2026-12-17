@@ -14,8 +14,21 @@ function initials(name = "") {
 }
 
 function formatIndex(val) {
-  const num = Number(val ?? 0);
+  if (val == null || Number.isNaN(Number(val))) return "—";
+  const num = Number(val);
   return (num > 0 ? "+" : "") + num.toFixed(2);
+}
+
+function formatEatTime(isoStr = "") {
+  const hhmm = (isoStr || "").slice(11, 16);
+  return hhmm ? `${hhmm} EAT` : "18:00 EAT";
+}
+
+function formatEatDateTime(isoStr = "") {
+  if (!isoStr) return "";
+  const datePart = isoStr.slice(0, 10);
+  const timePart = isoStr.slice(11, 16);
+  return timePart ? `${datePart} | ${timePart} EAT` : datePart;
 }
 
 function normCdf(x, mean, std) {
@@ -42,7 +55,7 @@ async function fetchLive() {
       const aTotal = g.away_total ?? "-";
       const qStr = isLive
         ? `Q1: ${g.home_q1 ?? "-"}-${g.away_q1 ?? "-"} | Q2: ${g.home_q2 ?? "-"}-${g.away_q2 ?? "-"}`
-        : `Tip-off: ${(g.game_date || "").slice(11, 16)} UTC`;
+        : `Tip-off: ${formatEatTime(g.game_date)}`;
       return `
         <div class="live-card" onclick="openMatchDetail(${g.game_id})">
           <div class="live-meta">
@@ -88,7 +101,6 @@ function renderPredictions() {
     return;
   }
 
-  // Group matches by league header bar like the matrix screenshot
   const groups = new Map();
   for (const p of filtered) {
     const key = `${(p.country || "GLOBAL").toUpperCase()}: ${(p.league_name || "LEAGUE").toUpperCase()}`;
@@ -106,7 +118,7 @@ function renderPredictions() {
       const p1 = Number(p.prob_1 ?? 50);
       const px = Number(p.prob_x ?? 3);
       const p2 = Number(p.prob_2 ?? 47);
-      const kickoff = (p.game_date || "").slice(11, 16) || "18:00";
+      const kickoff = formatEatTime(p.game_date);
       const h1Tag = p.h1_available ? "1H" : "1H Est.";
 
       return `
@@ -238,20 +250,27 @@ async function openMatchDetail(gameId) {
     followBtn.classList.toggle("active", isFollowed);
     followBtn.innerHTML = `${isFollowed ? "&#9733;" : "&#9734;"} ${isFollowed ? "Following" : "Follow match"}`;
 
-    const dtFormatted = (d.game_date || "").replace("T", " | ").slice(0, 19);
+    const dtFormatted = formatEatDateTime(d.game_date);
+    const hasHistory = d.has_history !== false && d.under_over != null;
     const scoreDisplay = (d.home_total != null && d.away_total != null)
       ? `${d.home_total} : ${d.away_total}`
-      : `${Number(d.under_over.home.line).toFixed(0)} : ${Number(d.under_over.away.line).toFixed(0)}`;
+      : hasHistory
+        ? `${Number(d.under_over.home.line).toFixed(0)} : ${Number(d.under_over.away.line).toFixed(0)}`
+        : "— : —";
 
-    const formMin = Math.min(-15, d.calc_form_home, d.calc_form_away);
-    const formMax = Math.max(15, d.calc_form_home, d.calc_form_away);
+    const formHomeVal = d.calc_form_home != null ? Number(d.calc_form_home) : 0;
+    const formAwayVal = d.calc_form_away != null ? Number(d.calc_form_away) : 0;
+    const formMin = Math.min(-15, formHomeVal, formAwayVal);
+    const formMax = Math.max(15, formHomeVal, formAwayVal);
     const formSpan = Math.max(1, formMax - formMin);
-    const formHomePct = Math.min(100, Math.max(5, ((d.calc_form_home - formMin) / formSpan) * 100));
+    const formHomePct = Math.min(100, Math.max(5, ((formHomeVal - formMin) / formSpan) * 100));
 
-    const pwrMin = Math.min(-25, d.team_power_home, d.team_power_away);
-    const pwrMax = Math.max(25, d.team_power_home, d.team_power_away);
+    const pwrHomeVal = d.team_power_home != null ? Number(d.team_power_home) : 0;
+    const pwrAwayVal = d.team_power_away != null ? Number(d.team_power_away) : 0;
+    const pwrMin = Math.min(-25, pwrHomeVal, pwrAwayVal);
+    const pwrMax = Math.max(25, pwrHomeVal, pwrAwayVal);
     const pwrSpan = Math.max(1, pwrMax - pwrMin);
-    const pwrHomePct = Math.min(100, Math.max(5, ((d.team_power_home - pwrMin) / pwrSpan) * 100));
+    const pwrHomePct = Math.min(100, Math.max(5, ((pwrHomeVal - pwrMin) / pwrSpan) * 100));
 
     const uoKeys = [
       { key: "total", title: "Total", min: 90, max: 230 },
@@ -259,27 +278,29 @@ async function openMatchDetail(gameId) {
       { key: "away", title: d.away_team, min: 45, max: 130 },
     ];
 
-    const slidersHtml = uoKeys.map(cfg => {
-      const spec = d.under_over[cfg.key];
-      const uPct = Math.round(normCdf(spec.line, spec.mean, spec.std) * 100);
-      const oPct = Math.max(0, 100 - uPct);
-      return `
-        <div class="uo-row">
-          <div class="uo-row-top">
-            <span>${cfg.title}</span>
-            <span class="q-line">Proj: ${spec.mean}</span>
-          </div>
-          <div class="uo-controls">
-            <button type="button" class="step-btn" onclick="stepSlider('${cfg.key}', -0.5)">-</button>
-            <input id="uo-slider-${cfg.key}" class="uo-slider" type="range" min="${cfg.min}" max="${cfg.max}" step="0.5" value="${spec.line}" oninput="updateSliderRow('${cfg.key}', this.value)" />
-            <button type="button" class="step-btn" onclick="stepSlider('${cfg.key}', 0.5)">+</button>
-            <span id="uo-line-${cfg.key}" class="uo-line-val">${Number(spec.line).toFixed(1)}</span>
-            <span id="uo-under-${cfg.key}" class="uo-badge uo-under">U ${uPct}%</span>
-            <span id="uo-over-${cfg.key}" class="uo-badge uo-over">O ${oPct}%</span>
-          </div>
-        </div>
-      `;
-    }).join("");
+    const slidersHtml = hasHistory
+      ? uoKeys.map(cfg => {
+          const spec = d.under_over[cfg.key];
+          const uPct = Math.round(normCdf(spec.line, spec.mean, spec.std) * 100);
+          const oPct = Math.max(0, 100 - uPct);
+          return `
+            <div class="uo-row">
+              <div class="uo-row-top">
+                <span>${cfg.title}</span>
+                <span class="q-line">Proj: ${spec.mean}</span>
+              </div>
+              <div class="uo-controls">
+                <button type="button" class="step-btn" onclick="stepSlider('${cfg.key}', -0.5)">-</button>
+                <input id="uo-slider-${cfg.key}" class="uo-slider" type="range" min="${cfg.min}" max="${cfg.max}" step="0.5" value="${spec.line}" oninput="updateSliderRow('${cfg.key}', this.value)" />
+                <button type="button" class="step-btn" onclick="stepSlider('${cfg.key}', 0.5)">+</button>
+                <span id="uo-line-${cfg.key}" class="uo-line-val">${Number(spec.line).toFixed(1)}</span>
+                <span id="uo-under-${cfg.key}" class="uo-badge uo-under">U ${uPct}%</span>
+                <span id="uo-over-${cfg.key}" class="uo-badge uo-over">O ${oPct}%</span>
+              </div>
+            </div>
+          `;
+        }).join("")
+      : `<p class="q-line">No prior match or H2H history available yet.</p>`;
 
     body.innerHTML = `
       <div class="hero-card">
@@ -292,7 +313,7 @@ async function openMatchDetail(gameId) {
           </div>
           <div>
             <div class="hero-score">${scoreDisplay}</div>
-            <div class="hero-tip-pill">${d.ft_pick || "TIP"}</div>
+            <div class="hero-tip-pill">${d.ft_pick || (hasHistory ? "TIP" : "No history")}</div>
           </div>
           <div class="hero-team-box">
             <div class="hero-logo">${initials(d.away_team)}</div>
@@ -306,42 +327,42 @@ async function openMatchDetail(gameId) {
         <div class="analytics-title">&#129504; Matrix Analytics (1H &amp; FT Overs)</div>
         <div class="matrix-split-row">
           <div class="index-tile">
-            <div class="index-tile-val">${formatIndex(d.matrix_index)}</div>
+            <div class="index-tile-val">${hasHistory ? formatIndex(d.matrix_index) : "—"}</div>
             <div class="index-tile-lbl">INDEX</div>
           </div>
           <div class="prob-tile">
             <div class="prob-tile-key">1</div>
-            <div class="prob-tile-val">${d.prob_1}%</div>
+            <div class="prob-tile-val">${hasHistory && d.prob_1 != null ? `${d.prob_1}%` : "—"}</div>
           </div>
           <div class="prob-tile">
             <div class="prob-tile-key">X</div>
-            <div class="prob-tile-val">${d.prob_x}%</div>
+            <div class="prob-tile-val">${hasHistory && d.prob_x != null ? `${d.prob_x}%` : "—"}</div>
           </div>
           <div class="prob-tile">
             <div class="prob-tile-key">2</div>
-            <div class="prob-tile-val">${d.prob_2}%</div>
+            <div class="prob-tile-val">${hasHistory && d.prob_2 != null ? `${d.prob_2}%` : "—"}</div>
           </div>
         </div>
 
         <div class="metric-bar-block">
           <div class="metric-bar-header">
-            <span>${Number(d.calc_form_home).toFixed(2)}</span>
+            <span>${hasHistory && d.calc_form_home != null ? Number(d.calc_form_home).toFixed(2) : "—"}</span>
             <span>Calculated Form</span>
-            <span>${Number(d.calc_form_away).toFixed(2)}</span>
+            <span>${hasHistory && d.calc_form_away != null ? Number(d.calc_form_away).toFixed(2) : "—"}</span>
           </div>
           <div class="metric-bar-track">
-            <div class="metric-bar-fill" style="width:${formHomePct}%"></div>
+            <div class="metric-bar-fill" style="width:${hasHistory ? formHomePct : 0}%"></div>
           </div>
         </div>
 
         <div class="metric-bar-block">
           <div class="metric-bar-header">
-            <span>${Number(d.team_power_home).toFixed(2)}</span>
+            <span>${hasHistory && d.team_power_home != null ? Number(d.team_power_home).toFixed(2) : "—"}</span>
             <span>Team Power</span>
-            <span>${Number(d.team_power_away).toFixed(2)}</span>
+            <span>${hasHistory && d.team_power_away != null ? Number(d.team_power_away).toFixed(2) : "—"}</span>
           </div>
           <div class="metric-bar-track">
-            <div class="metric-bar-fill" style="width:${pwrHomePct}%"></div>
+            <div class="metric-bar-fill" style="width:${hasHistory ? pwrHomePct : 0}%"></div>
           </div>
         </div>
       </div>
