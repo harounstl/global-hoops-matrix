@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Global Hoops Matrix — Halftime &amp; Full-Time Overs</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo-dot"></div>
+      <div>
+        <h1>Global Hoops Matrix</h1>
+        <p class="subtitle">1H &amp; FT (+ OT) Overs &bull; Matrix INDEX &amp; 1/X/2 &bull; Excludes USA, China, Brazil, Australia, Korea &amp; Japan</p>
+      </div>
+    </div>
+    <div class="actions">
+      <span id="last-sync" class="sync-badge">Ready</span>
+      <button id="sync-btn" class="btn-primary">Sync Live Data</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="live-strip">
+      <div class="section-head">
+        <h2>Live &amp; Today's Scores</h2>
+        <span class="pill live-pill">AUTO-POLL</span>
+      </div>
+      <div id="live-grid" class="live-grid"></div>
+    </section>
+
+    <section class="tabs-bar">
+      <div class="tabs">
+        <button class="tab active" data-tier="top5">Top 5 Best</button>
+        <button class="tab" data-tier="top10">Top 10 Best</button>
+        <button class="tab" data-tier="all">Overall Slate</button>
+      </div>
+
+      <div class="controls-right">
+        <div class="sort-group" role="group" aria-label="Sort predictions">
+          <span class="sort-label">Sort:</span>
+          <button class="sort-btn active" data-sort="overall">Overall %</button>
+          <button class="sort-btn" data-sort="h1">1H Over %</button>
+          <button class="sort-btn" data-sort="ft">FT Over %</button>
+        </div>
+        <input id="search-input" type="text" placeholder="Filter by team, league, or country..." />
+      </div>
+    </section>
+
+    <section id="predictions-container" class="matrix-feed"></section>
+  </main>
+
+  <!-- Match Detail Drawer / Modal -->
+  <div id="match-detail-backdrop" class="detail-backdrop hidden" aria-hidden="true">
+    <aside id="match-detail-panel" class="detail-panel" role="dialog" aria-modal="true" aria-labelledby="detail-match-title">
+      <div class="detail-topbar">
+        <span id="detail-league-label" class="detail-league-tag">LEAGUE</span>
+        <div class="detail-topbar-actions">
+          <button id="follow-match-btn" class="follow-btn" type="button">&#9734; Follow match</button>
+          <button id="close-detail-btn" class="close-detail-btn" type="button" aria-label="Close detail">&times;</button>
+        </div>
+      </div>
+
+      <div id="detail-body" class="detail-body"></div>
+    </aside>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
