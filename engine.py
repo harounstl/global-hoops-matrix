@@ -1,0 +1,412 @@
+"""
+Safe-side Halftime (H1) & Full-Time (+ OT) Overs prediction engine
+for global basketball (excluding USA, China, Brazil, Australia, Korea, and Japan).
+Computes INDEX, 1 / X / 2 probabilities, Calculated Form, Team Power,
+and last-8 match history for the match-detail view.
+Never treats missing/None quarter values as 0 points.
+"""
+import math
+from db import get_conn, init_db
+
+HOME_ADV_FT = 2.6
+HOME_ADV_H1 = 1.4
+
+
+def _mean(vals):
+    return sum(vals) / len(vals) if vals else 0.0
+
+
+def _std(vals):
+    if len(vals) < 2:
+        return 6.0
+    m = _mean(vals)
+    return math.sqrt(sum((v - m) ** 2 for v in vals) / len(vals))
+
+
+def _norm_cdf(x: float, mean: float = 0.0, std: float = 1.0) -> float:
+    z = (x - mean) / max(std, 1e-6)
+    return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+
+
+def _over_line(projected_total: float, cushion: float = 2.5) -> float:
+    return math.floor((projected_total - cushion) * 2) / 2.0
+
+
+def _half_step(val: float) -> float:
+    return round(val * 2.0) / 2.0 - 0.5 if (round(val * 2.0) % 2 == 0) else round(val * 2.0) / 2.0
+
+
+def _team_recent(conn, team_id: int, before_date: str, limit: int = 8):
+    rows = conn.execute(
+        """
+        SELECT * FROM games
+        WHERE status_short = 'FT'
+          AND game_date < ?
+          AND (home_team_id = ? OR away_team_id = ?)
+        ORDER BY game_date DESC
+        LIMIT ?
+        """,
+        (before_date, team_id, team_id, limit),
+    ).fetchall()
+
+    h1_for, h1_ag = [], []
+    ft_for, ft_ag = [], []
+    margins = []
+    recent_list = []
+
+    for r in rows:
+        is_home = r["home_team_id"] == team_id
+        hq1, hq2, htot = r["home_q1"], r["home_q2"], r["home_total"]
+        aq1, aq2, atot = r["away_q1"], r["away_q2"], r["away_total"]
+
+        pts_for = htot if is_home else atot
+        pts_ag = atot if is_home else htot
+
+        if pts_for is not None and pts_ag is not None:
+            ft_for.append(pts_for)
+            ft_ag.append(pts_ag)
+            margins.append(pts_for - pts_ag)
+            won = pts_for > pts_ag
+            recent_list.append({
+                "game_id": r["game_id"],
+                "date_short": (r["game_date"] or "")[8:10] + "." + (r["game_date"] or "")[5:7] + ".",
+                "venue": "H" if is_home else "A",
+                "opponent": r["away_team_name"] if is_home else r["home_team_name"],
+                "pts_for": pts_for,
+                "pts_ag": pts_ag,
+                "score_str": f"{pts_for}:{pts_ag}",
+                "won": won,
+            })
+
+        if None not in (hq1, hq2, aq1, aq2):
+            if is_home:
+                h1_for.append(hq1 + hq2)
+                h1_ag.append(aq1 + aq2)
+            else:
+                h1_for.append(aq1 + aq2)
+                h1_ag.append(hq1 + hq2)
+
+    return {
+        "n": len(rows),
+        "h1_for": h1_for,
+        "h1_ag": h1_ag,
+        "ft_for": ft_for,
+        "ft_ag": ft_ag,
+        "margins": margins,
+        "recent_8": recent_list,
+    }
+
+
+def _h2h_last5(conn, home_id: int, away_id: int, before_date: str):
+    rows = conn.execute(
+        """
+        SELECT * FROM games
+        WHERE status_short = 'FT'
+          AND game_date < ?
+          AND ((home_team_id = ? AND away_team_id = ?)
+            OR (home_team_id = ? AND away_team_id = ?))
+        ORDER BY game_date DESC
+        LIMIT 5
+        """,
+        (before_date, home_id, away_id, away_id, home_id),
+    ).fetchall()
+
+    h1_h, h1_a, ft_h, ft_a = [], [], [], []
+    for r in rows:
+        hq1, hq2, htot = r["home_q1"], r["home_q2"], r["home_total"]
+        aq1, aq2, atot = r["away_q1"], r["away_q2"], r["away_total"]
+
+        if htot is not None and atot is not None:
+            if r["home_team_id"] == home_id:
+                ft_h.append(htot)
+                ft_a.append(atot)
+            else:
+                ft_h.append(atot)
+                ft_a.append(htot)
+
+        if None not in (hq1, hq2, aq1, aq2):
+            if r["home_team_id"] == home_id:
+                h1_h.append(hq1 + hq2)
+                h1_a.append(aq1 + aq2)
+            else:
+                h1_h.append(aq1 + aq2)
+                h1_a.append(hq1 + hq2)
+
+    return {
+        "n": len(rows),
+        "h1_h": h1_h,
+        "h1_a": h1_a,
+        "ft_h": ft_h,
+        "ft_a": ft_a,
+    }
+
+
+def _over_confidence(projected_total: float, line: float, std_val: float, sample_n: int, scale: float) -> float:
+    cushion_edge = max(0.0, projected_total - line)
+    base = 52.0 + (cushion_edge / max(std_val, 2.0)) * scale
+    sample_penalty = max(0.0, (5 - sample_n) * 3.0)
+    return round(max(45.0, min(94.0, base - sample_penalty)), 1)
+
+
+def _compute_matrix_metrics(h_data: dict, a_data: dict, ft_h_proj: float, ft_a_proj: float):
+    # Calculated form based on recent point margins relative to league baseline
+    h_form = round(_mean(h_data["margins"][:5]) * 0.65, 2) if h_data["margins"] else 0.0
+    a_form = round(_mean(a_data["margins"][:5]) * 0.65, 2) if a_data["margins"] else 0.0
+
+    # Team power centered around typical ~82-pt baseline
+    h_power = round((ft_h_proj - 82.0) * 1.45 + h_form * 0.4, 2)
+    a_power = round((ft_a_proj - 82.0) * 1.45 + a_form * 0.4, 2)
+
+    # Signed matrix INDEX (positive favors Home '1', negative favors Away '2')
+    raw_index = ((ft_h_proj - ft_a_proj) * 1.35) + ((h_form - a_form) * 0.6)
+    matrix_index = round(max(-45.0, min(45.0, raw_index)), 2)
+
+    # 1 / X / 2 probabilities (X represents tight tie/OT margin band)
+    margin_diff = ft_h_proj - ft_a_proj
+    p_home_raw = _norm_cdf(margin_diff - 1.5, mean=0.0, std=11.0)
+    p_away_raw = 1.0 - _norm_cdf(margin_diff + 1.5, mean=0.0, std=11.0)
+    p_x = 3
+    rem = max(0, 100 - p_x)
+    denom = max(1e-6, p_home_raw + p_away_raw)
+    p_1 = int(round((p_home_raw / denom) * rem))
+    p_2 = max(1, rem - p_1)
+    # Adjust rounding drift to sum cleanly to 100
+    diff_100 = 100 - (p_1 + p_x + p_2)
+    if p_1 >= p_2:
+        p_1 += diff_100
+    else:
+        p_2 += diff_100
+
+    return {
+        "matrix_index": matrix_index,
+        "prob_1": p_1,
+        "prob_x": p_x,
+        "prob_2": p_2,
+        "calc_form_home": h_form,
+        "calc_form_away": a_form,
+        "team_power_home": h_power,
+        "team_power_away": a_power,
+        "total_line_default": _half_step(ft_h_proj + ft_a_proj),
+        "home_line_default": _half_step(ft_h_proj),
+        "away_line_default": _half_step(ft_a_proj),
+    }
+
+
+def compute_predictions() -> list:
+    init_db()
+    conn = get_conn()
+
+    fixtures = conn.execute(
+        """
+        SELECT * FROM games
+        WHERE status_short != 'FT'
+        ORDER BY game_date ASC
+        """
+    ).fetchall()
+
+    results = []
+    for f in fixtures:
+        hid, aid = f["home_team_id"], f["away_team_id"]
+        h8 = _team_recent(conn, hid, f["game_date"], limit=8)
+        a8 = _team_recent(conn, aid, f["game_date"], limit=8)
+        h5 = {
+            "n": min(5, h8["n"]),
+            "h1_for": h8["h1_for"][:5],
+            "h1_ag": h8["h1_ag"][:5],
+            "ft_for": h8["ft_for"][:5],
+            "ft_ag": h8["ft_ag"][:5],
+        }
+        a5 = {
+            "n": min(5, a8["n"]),
+            "h1_for": a8["h1_for"][:5],
+            "h1_ag": a8["h1_ag"][:5],
+            "ft_for": a8["ft_for"][:5],
+            "ft_ag": a8["ft_ag"][:5],
+        }
+        h2h = _h2h_last5(conn, hid, aid, f["game_date"])
+
+        if h5["n"] == 0 and a5["n"] == 0:
+            continue
+
+        w_h2h = 0.40 if h2h["n"] >= 3 else (0.25 if h2h["n"] >= 1 else 0.0)
+        w_form = 1.0 - w_h2h
+
+        # --- FT + OT Over ---
+        ft_h_form = (_mean(h5["ft_for"]) + _mean(a5["ft_ag"])) / 2.0 + HOME_ADV_FT
+        ft_a_form = (_mean(a5["ft_for"]) + _mean(h5["ft_ag"])) / 2.0
+        ft_h_proj = w_form * ft_h_form + w_h2h * _mean(h2h["ft_h"]) if (w_h2h and h2h["ft_h"]) else ft_h_form
+        ft_a_proj = w_form * ft_a_form + w_h2h * _mean(h2h["ft_a"]) if (w_h2h and h2h["ft_a"]) else ft_a_form
+        ft_total = ft_h_proj + ft_a_proj
+        ft_line = _over_line(ft_total, cushion=2.5)
+        ft_pick = f"Over {ft_line:.1f} (incl. OT)"
+        ft_std = (_std(h5["ft_for"]) + _std(a5["ft_for"])) / 2.0
+        ft_conf = _over_confidence(ft_total, ft_line, ft_std, min(h5["n"], a5["n"]), 14.0)
+
+        # --- Halftime (H1) Over ---
+        h1_available = int(len(h5["h1_for"]) >= 3 and len(a5["h1_for"]) >= 3)
+        if h1_available:
+            h1_h_form = (_mean(h5["h1_for"]) + _mean(a5["h1_ag"])) / 2.0 + HOME_ADV_H1
+            h1_a_form = (_mean(a5["h1_for"]) + _mean(h5["h1_ag"])) / 2.0
+            h1_h_proj = w_form * h1_h_form + w_h2h * _mean(h2h["h1_h"]) if (w_h2h and h2h["h1_h"]) else h1_h_form
+            h1_a_proj = w_form * h1_a_form + w_h2h * _mean(h2h["h1_a"]) if (w_h2h and h2h["h1_a"]) else h1_a_form
+            h1_total = h1_h_proj + h1_a_proj
+            h1_line = _over_line(h1_total, cushion=1.5)
+            h1_pick = f"Over {h1_line:.1f} (1H)"
+            h1_std = (_std(h5["h1_for"]) + _std(a5["h1_for"])) / 2.0
+            h1_conf = _over_confidence(h1_total, h1_line, h1_std, min(len(h5["h1_for"]), len(a5["h1_for"])), 14.0)
+        else:
+            h1_h_proj = ft_h_proj * 0.48
+            h1_a_proj = ft_a_proj * 0.48
+            h1_total = h1_h_proj + h1_a_proj
+            h1_line = _over_line(h1_total, cushion=2.0)
+            h1_pick = f"Over {h1_line:.1f} (1H Est.)"
+            h1_conf = round(max(45.0, ft_conf - 6.0), 1)
+
+        if h1_available:
+            overall_conf = round(0.45 * h1_conf + 0.55 * ft_conf, 1)
+        else:
+            overall_conf = round(0.25 * h1_conf + 0.75 * ft_conf, 1)
+
+        matrix_metrics = _compute_matrix_metrics(h8, a8, ft_h_proj, ft_a_proj)
+
+        results.append({
+            "game_id": f["game_id"],
+            "league_name": f["league_name"],
+            "country": f["country"],
+            "home_team": f["home_team_name"],
+            "away_team": f["away_team_name"],
+            "game_date": f["game_date"],
+            "status_short": f["status_short"],
+            "h1_home_proj": round(h1_h_proj, 1),
+            "h1_away_proj": round(h1_a_proj, 1),
+            "h1_total_proj": round(h1_total, 1),
+            "h1_line": h1_line,
+            "h1_pick": h1_pick,
+            "h1_conf": h1_conf,
+            "h1_available": h1_available,
+            "ft_home_proj": round(ft_h_proj, 1),
+            "ft_away_proj": round(ft_a_proj, 1),
+            "ft_total_proj": round(ft_total, 1),
+            "ft_line": ft_line,
+            "ft_pick": ft_pick,
+            "ft_conf": ft_conf,
+            "overall_conf": overall_conf,
+            "h2h_sample": h2h["n"],
+            "home_last5_sample": h5["n"],
+            "away_last5_sample": a5["n"],
+            **matrix_metrics,
+        })
+
+    results.sort(key=lambda x: x["overall_conf"], reverse=True)
+    for idx, r in enumerate(results):
+        if idx < 5:
+            r["rank_tier"] = "TOP_5"
+        elif idx < 10:
+            r["rank_tier"] = "TOP_10"
+        else:
+            r["rank_tier"] = "OVERALL"
+
+    conn.execute("DELETE FROM predictions")
+    conn.executemany(
+        """
+        INSERT INTO predictions (
+            game_id, league_name, country, home_team, away_team, game_date, status_short,
+            h1_home_proj, h1_away_proj, h1_total_proj, h1_line, h1_pick, h1_conf, h1_available,
+            ft_home_proj, ft_away_proj, ft_total_proj, ft_line, ft_pick, ft_conf,
+            overall_conf, matrix_index, prob_1, prob_x, prob_2,
+            calc_form_home, calc_form_away, team_power_home, team_power_away,
+            total_line_default, home_line_default, away_line_default,
+            h2h_sample, home_last5_sample, away_last5_sample, rank_tier
+        ) VALUES (
+            :game_id, :league_name, :country, :home_team, :away_team, :game_date, :status_short,
+            :h1_home_proj, :h1_away_proj, :h1_total_proj, :h1_line, :h1_pick, :h1_conf, :h1_available,
+            :ft_home_proj, :ft_away_proj, :ft_total_proj, :ft_line, :ft_pick, :ft_conf,
+            :overall_conf, :matrix_index, :prob_1, :prob_x, :prob_2,
+            :calc_form_home, :calc_form_away, :team_power_home, :team_power_away,
+            :total_line_default, :home_line_default, :away_line_default,
+            :h2h_sample, :home_last5_sample, :away_last5_sample, :rank_tier
+        )
+        """,
+        results,
+    )
+    conn.commit()
+    conn.close()
+    return results
+
+
+def get_match_detail(game_id: int) -> dict | None:
+    init_db()
+    conn = get_conn()
+    game = conn.execute("SELECT * FROM games WHERE game_id = ?", (game_id,)).fetchone()
+    if not game:
+        conn.close()
+        return None
+
+    pred = conn.execute("SELECT * FROM predictions WHERE game_id = ?", (game_id,)).fetchone()
+    h8 = _team_recent(conn, game["home_team_id"], game["game_date"], limit=8)
+    a8 = _team_recent(conn, game["away_team_id"], game["game_date"], limit=8)
+    conn.close()
+
+    ft_h_proj = pred["ft_home_proj"] if pred else (_mean(h8["ft_for"]) or 82.0)
+    ft_a_proj = pred["ft_away_proj"] if pred else (_mean(a8["ft_for"]) or 80.0)
+    fallback_metrics = _compute_matrix_metrics(h8, a8, ft_h_proj, ft_a_proj)
+
+    h_std = max(7.5, _std(h8["ft_for"]))
+    a_std = max(7.5, _std(a8["ft_for"]))
+    tot_std = math.sqrt(h_std ** 2 + a_std ** 2)
+
+    return {
+        "game_id": game["game_id"],
+        "league_name": game["league_name"],
+        "country": game["country"],
+        "game_date": game["game_date"],
+        "status_short": game["status_short"],
+        "status_long": game["status_long"],
+        "home_team_id": game["home_team_id"],
+        "home_team": game["home_team_name"],
+        "away_team_id": game["away_team_id"],
+        "away_team": game["away_team_name"],
+        "home_total": game["home_total"],
+        "away_total": game["away_total"],
+        "matrix_index": pred["matrix_index"] if pred and pred["matrix_index"] is not None else fallback_metrics["matrix_index"],
+        "prob_1": pred["prob_1"] if pred and pred["prob_1"] is not None else fallback_metrics["prob_1"],
+        "prob_x": pred["prob_x"] if pred and pred["prob_x"] is not None else fallback_metrics["prob_x"],
+        "prob_2": pred["prob_2"] if pred and pred["prob_2"] is not None else fallback_metrics["prob_2"],
+        "calc_form_home": pred["calc_form_home"] if pred and pred["calc_form_home"] is not None else fallback_metrics["calc_form_home"],
+        "calc_form_away": pred["calc_form_away"] if pred and pred["calc_form_away"] is not None else fallback_metrics["calc_form_away"],
+        "team_power_home": pred["team_power_home"] if pred and pred["team_power_home"] is not None else fallback_metrics["team_power_home"],
+        "team_power_away": pred["team_power_away"] if pred and pred["team_power_away"] is not None else fallback_metrics["team_power_away"],
+        "h1_pick": pred["h1_pick"] if pred else None,
+        "h1_conf": pred["h1_conf"] if pred else None,
+        "ft_pick": pred["ft_pick"] if pred else None,
+        "ft_conf": pred["ft_conf"] if pred else None,
+        "overall_conf": pred["overall_conf"] if pred else None,
+        "under_over": {
+            "total": {
+                "line": pred["total_line_default"] if pred and pred["total_line_default"] is not None else fallback_metrics["total_line_default"],
+                "mean": round(ft_h_proj + ft_a_proj, 1),
+                "std": round(tot_std, 2),
+            },
+            "home": {
+                "label": game["home_team_name"],
+                "line": pred["home_line_default"] if pred and pred["home_line_default"] is not None else fallback_metrics["home_line_default"],
+                "mean": round(ft_h_proj, 1),
+                "std": round(h_std, 2),
+            },
+            "away": {
+                "label": game["away_team_name"],
+                "line": pred["away_line_default"] if pred and pred["away_line_default"] is not None else fallback_metrics["away_line_default"],
+                "mean": round(ft_a_proj, 1),
+                "std": round(a_std, 2),
+            },
+        },
+        "home_form_dots": [r["won"] for r in h8["recent_8"][:5]],
+        "away_form_dots": [r["won"] for r in a8["recent_8"][:5]],
+        "home_last8": h8["recent_8"],
+        "away_last8": a8["recent_8"],
+    }
+
+
+if __name__ == "__main__":
+    preds = compute_predictions()
+    print(f"Computed {len(preds)} Halftime & Full-Time Over predictions.")
