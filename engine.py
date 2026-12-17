@@ -148,20 +148,58 @@ def _over_confidence(projected_total: float, line: float, std_val: float, sample
     return round(max(45.0, min(94.0, base - sample_penalty)), 1)
 
 
-def _compute_matrix_metrics(h_data: dict, a_data: dict, ft_h_proj: float, ft_a_proj: float):
-    # Calculated form based on recent point margins relative to league baseline
-    h_form = round(_mean(h_data["margins"][:5]) * 0.65, 2) if h_data["margins"] else 0.0
-    a_form = round(_mean(a_data["margins"][:5]) * 0.65, 2) if a_data["margins"] else 0.0
+def _project_side_ft(team_ft_for, opp_ft_ag, h2h_pts, is_home: bool, w_h2h: float):
+    adv = HOME_ADV_FT if is_home else 0.0
+    has_team = len(team_ft_for) > 0
+    has_opp = len(opp_ft_ag) > 0
+    has_h2h = len(h2h_pts) > 0
 
-    # Team power centered around typical ~82-pt baseline
+    if not has_team and not has_opp and not has_h2h:
+        return None
+
+    if has_team and has_opp:
+        base_form = (_mean(team_ft_for) + _mean(opp_ft_ag)) / 2.0 + adv
+    elif has_team:
+        base_form = _mean(team_ft_for) + adv
+    elif has_opp:
+        base_form = _mean(opp_ft_ag) + adv
+    else:
+        return round(_mean(h2h_pts), 1)
+
+    if not has_h2h:
+        return round(base_form, 1)
+
+    eff_w_h2h = max(w_h2h, 0.5) if not (has_team and has_opp) else w_h2h
+    return round((1.0 - eff_w_h2h) * base_form + eff_w_h2h * _mean(h2h_pts), 1)
+
+
+def _compute_matrix_metrics(h_data: dict, a_data: dict, ft_h_proj: float, ft_a_proj: float, h2h_data: dict | None = None):
+    h2h_data = h2h_data or {"n": 0, "ft_h": [], "ft_a": []}
+    h_margins = h_data["margins"][:5]
+    a_margins = a_data["margins"][:5]
+
+    if h_margins:
+        h_form = round(_mean(h_margins) * 0.65, 2)
+    elif h2h_data["ft_h"] and h2h_data["ft_a"]:
+        h_h2h_margins = [h - a for h, a in zip(h2h_data["ft_h"], h2h_data["ft_a"])]
+        h_form = round(_mean(h_h2h_margins) * 0.65, 2)
+    else:
+        h_form = 0.0
+
+    if a_margins:
+        a_form = round(_mean(a_margins) * 0.65, 2)
+    elif h2h_data["ft_h"] and h2h_data["ft_a"]:
+        a_h2h_margins = [a - h for h, a in zip(h2h_data["ft_h"], h2h_data["ft_a"])]
+        a_form = round(_mean(a_h2h_margins) * 0.65, 2)
+    else:
+        a_form = 0.0
+
     h_power = round((ft_h_proj - 82.0) * 1.45 + h_form * 0.4, 2)
     a_power = round((ft_a_proj - 82.0) * 1.45 + a_form * 0.4, 2)
 
-    # Signed matrix INDEX (positive favors Home '1', negative favors Away '2')
     raw_index = ((ft_h_proj - ft_a_proj) * 1.35) + ((h_form - a_form) * 0.6)
     matrix_index = round(max(-45.0, min(45.0, raw_index)), 2)
 
-    # 1 / X / 2 probabilities (X represents tight tie/OT margin band)
     margin_diff = ft_h_proj - ft_a_proj
     p_home_raw = _norm_cdf(margin_diff - 1.5, mean=0.0, std=11.0)
     p_away_raw = 1.0 - _norm_cdf(margin_diff + 1.5, mean=0.0, std=11.0)
@@ -170,7 +208,6 @@ def _compute_matrix_metrics(h_data: dict, a_data: dict, ft_h_proj: float, ft_a_p
     denom = max(1e-6, p_home_raw + p_away_raw)
     p_1 = int(round((p_home_raw / denom) * rem))
     p_2 = max(1, rem - p_1)
-    # Adjust rounding drift to sum cleanly to 100
     diff_100 = 100 - (p_1 + p_x + p_2)
     if p_1 >= p_2:
         p_1 += diff_100
@@ -210,14 +247,14 @@ def compute_predictions() -> list:
         h8 = _team_recent(conn, hid, f["game_date"], limit=8)
         a8 = _team_recent(conn, aid, f["game_date"], limit=8)
         h5 = {
-            "n": min(5, h8["n"]),
+            "n": min(5, len(h8["ft_for"])),
             "h1_for": h8["h1_for"][:5],
             "h1_ag": h8["h1_ag"][:5],
             "ft_for": h8["ft_for"][:5],
             "ft_ag": h8["ft_ag"][:5],
         }
         a5 = {
-            "n": min(5, a8["n"]),
+            "n": min(5, len(a8["ft_for"])),
             "h1_for": a8["h1_for"][:5],
             "h1_ag": a8["h1_ag"][:5],
             "ft_for": a8["ft_for"][:5],
@@ -225,26 +262,26 @@ def compute_predictions() -> list:
         }
         h2h = _h2h_last5(conn, hid, aid, f["game_date"])
 
-        if h5["n"] == 0 and a5["n"] == 0:
+        if h5["n"] == 0 and a5["n"] == 0 and h2h["n"] == 0:
             continue
 
         w_h2h = 0.40 if h2h["n"] >= 3 else (0.25 if h2h["n"] >= 1 else 0.0)
-        w_form = 1.0 - w_h2h
 
-        # --- FT + OT Over ---
-        ft_h_form = (_mean(h5["ft_for"]) + _mean(a5["ft_ag"])) / 2.0 + HOME_ADV_FT
-        ft_a_form = (_mean(a5["ft_for"]) + _mean(h5["ft_ag"])) / 2.0
-        ft_h_proj = w_form * ft_h_form + w_h2h * _mean(h2h["ft_h"]) if (w_h2h and h2h["ft_h"]) else ft_h_form
-        ft_a_proj = w_form * ft_a_form + w_h2h * _mean(h2h["ft_a"]) if (w_h2h and h2h["ft_a"]) else ft_a_form
+        ft_h_proj = _project_side_ft(h5["ft_for"], a5["ft_ag"], h2h["ft_h"], True, w_h2h)
+        ft_a_proj = _project_side_ft(a5["ft_for"], h5["ft_ag"], h2h["ft_a"], False, w_h2h)
+        if ft_h_proj is None or ft_a_proj is None:
+            continue
+
         ft_total = ft_h_proj + ft_a_proj
         ft_line = _over_line(ft_total, cushion=2.5)
         ft_pick = f"Over {ft_line:.1f} (incl. OT)"
-        ft_std = (_std(h5["ft_for"]) + _std(a5["ft_for"])) / 2.0
-        ft_conf = _over_confidence(ft_total, ft_line, ft_std, min(h5["n"], a5["n"]), 14.0)
+        sample_n = max(1, min(h5["n"] or h2h["n"], a5["n"] or h2h["n"]))
+        ft_std = (_std(h5["ft_for"] or h2h["ft_h"]) + _std(a5["ft_for"] or h2h["ft_a"])) / 2.0
+        ft_conf = _over_confidence(ft_total, ft_line, ft_std, sample_n, 14.0)
 
-        # --- Halftime (H1) Over ---
         h1_available = int(len(h5["h1_for"]) >= 3 and len(a5["h1_for"]) >= 3)
         if h1_available:
+            w_form = 1.0 - w_h2h
             h1_h_form = (_mean(h5["h1_for"]) + _mean(a5["h1_ag"])) / 2.0 + HOME_ADV_H1
             h1_a_form = (_mean(a5["h1_for"]) + _mean(h5["h1_ag"])) / 2.0
             h1_h_proj = w_form * h1_h_form + w_h2h * _mean(h2h["h1_h"]) if (w_h2h and h2h["h1_h"]) else h1_h_form
@@ -267,7 +304,7 @@ def compute_predictions() -> list:
         else:
             overall_conf = round(0.25 * h1_conf + 0.75 * ft_conf, 1)
 
-        matrix_metrics = _compute_matrix_metrics(h8, a8, ft_h_proj, ft_a_proj)
+        matrix_metrics = _compute_matrix_metrics(h8, a8, ft_h_proj, ft_a_proj, h2h)
 
         results.append({
             "game_id": f["game_id"],
@@ -345,43 +382,24 @@ def get_match_detail(game_id: int) -> dict | None:
     pred = conn.execute("SELECT * FROM predictions WHERE game_id = ?", (game_id,)).fetchone()
     h8 = _team_recent(conn, game["home_team_id"], game["game_date"], limit=8)
     a8 = _team_recent(conn, game["away_team_id"], game["game_date"], limit=8)
+    h2h = _h2h_last5(conn, game["home_team_id"], game["away_team_id"], game["game_date"])
     conn.close()
 
-    ft_h_proj = pred["ft_home_proj"] if pred else (_mean(h8["ft_for"]) or 82.0)
-    ft_a_proj = pred["ft_away_proj"] if pred else (_mean(a8["ft_for"]) or 80.0)
-    fallback_metrics = _compute_matrix_metrics(h8, a8, ft_h_proj, ft_a_proj)
+    w_h2h = 0.40 if h2h["n"] >= 3 else (0.25 if h2h["n"] >= 1 else 0.0)
+    ft_h_proj = pred["ft_home_proj"] if pred else _project_side_ft(
+        h8["ft_for"][:5], a8["ft_ag"][:5], h2h["ft_h"], True, w_h2h
+    )
+    ft_a_proj = pred["ft_away_proj"] if pred else _project_side_ft(
+        a8["ft_for"][:5], h8["ft_ag"][:5], h2h["ft_a"], False, w_h2h
+    )
 
-    h_std = max(7.5, _std(h8["ft_for"]))
-    a_std = max(7.5, _std(a8["ft_for"]))
-    tot_std = math.sqrt(h_std ** 2 + a_std ** 2)
-
-    return {
-        "game_id": game["game_id"],
-        "league_name": game["league_name"],
-        "country": game["country"],
-        "game_date": game["game_date"],
-        "status_short": game["status_short"],
-        "status_long": game["status_long"],
-        "home_team_id": game["home_team_id"],
-        "home_team": game["home_team_name"],
-        "away_team_id": game["away_team_id"],
-        "away_team": game["away_team_name"],
-        "home_total": game["home_total"],
-        "away_total": game["away_total"],
-        "matrix_index": pred["matrix_index"] if pred and pred["matrix_index"] is not None else fallback_metrics["matrix_index"],
-        "prob_1": pred["prob_1"] if pred and pred["prob_1"] is not None else fallback_metrics["prob_1"],
-        "prob_x": pred["prob_x"] if pred and pred["prob_x"] is not None else fallback_metrics["prob_x"],
-        "prob_2": pred["prob_2"] if pred and pred["prob_2"] is not None else fallback_metrics["prob_2"],
-        "calc_form_home": pred["calc_form_home"] if pred and pred["calc_form_home"] is not None else fallback_metrics["calc_form_home"],
-        "calc_form_away": pred["calc_form_away"] if pred and pred["calc_form_away"] is not None else fallback_metrics["calc_form_away"],
-        "team_power_home": pred["team_power_home"] if pred and pred["team_power_home"] is not None else fallback_metrics["team_power_home"],
-        "team_power_away": pred["team_power_away"] if pred and pred["team_power_away"] is not None else fallback_metrics["team_power_away"],
-        "h1_pick": pred["h1_pick"] if pred else None,
-        "h1_conf": pred["h1_conf"] if pred else None,
-        "ft_pick": pred["ft_pick"] if pred else None,
-        "ft_conf": pred["ft_conf"] if pred else None,
-        "overall_conf": pred["overall_conf"] if pred else None,
-        "under_over": {
+    has_history = ft_h_proj is not None and ft_a_proj is not None
+    if has_history:
+        fallback_metrics = _compute_matrix_metrics(h8, a8, ft_h_proj, ft_a_proj, h2h)
+        h_std = max(7.5, _std(h8["ft_for"] or h2h["ft_h"]))
+        a_std = max(7.5, _std(a8["ft_for"] or h2h["ft_a"]))
+        tot_std = math.sqrt(h_std ** 2 + a_std ** 2)
+        under_over = {
             "total": {
                 "line": pred["total_line_default"] if pred and pred["total_line_default"] is not None else fallback_metrics["total_line_default"],
                 "mean": round(ft_h_proj + ft_a_proj, 1),
@@ -399,7 +417,48 @@ def get_match_detail(game_id: int) -> dict | None:
                 "mean": round(ft_a_proj, 1),
                 "std": round(a_std, 2),
             },
-        },
+        }
+    else:
+        fallback_metrics = {
+            "matrix_index": None,
+            "prob_1": None,
+            "prob_x": None,
+            "prob_2": None,
+            "calc_form_home": None,
+            "calc_form_away": None,
+            "team_power_home": None,
+            "team_power_away": None,
+        }
+        under_over = None
+
+    return {
+        "game_id": game["game_id"],
+        "league_name": game["league_name"],
+        "country": game["country"],
+        "game_date": game["game_date"],
+        "status_short": game["status_short"],
+        "status_long": game["status_long"],
+        "home_team_id": game["home_team_id"],
+        "home_team": game["home_team_name"],
+        "away_team_id": game["away_team_id"],
+        "away_team": game["away_team_name"],
+        "home_total": game["home_total"],
+        "away_total": game["away_total"],
+        "has_history": has_history,
+        "matrix_index": pred["matrix_index"] if pred and pred["matrix_index"] is not None else fallback_metrics["matrix_index"],
+        "prob_1": pred["prob_1"] if pred and pred["prob_1"] is not None else fallback_metrics["prob_1"],
+        "prob_x": pred["prob_x"] if pred and pred["prob_x"] is not None else fallback_metrics["prob_x"],
+        "prob_2": pred["prob_2"] if pred and pred["prob_2"] is not None else fallback_metrics["prob_2"],
+        "calc_form_home": pred["calc_form_home"] if pred and pred["calc_form_home"] is not None else fallback_metrics["calc_form_home"],
+        "calc_form_away": pred["calc_form_away"] if pred and pred["calc_form_away"] is not None else fallback_metrics["calc_form_away"],
+        "team_power_home": pred["team_power_home"] if pred and pred["team_power_home"] is not None else fallback_metrics["team_power_home"],
+        "team_power_away": pred["team_power_away"] if pred and pred["team_power_away"] is not None else fallback_metrics["team_power_away"],
+        "h1_pick": pred["h1_pick"] if pred else None,
+        "h1_conf": pred["h1_conf"] if pred else None,
+        "ft_pick": pred["ft_pick"] if pred else None,
+        "ft_conf": pred["ft_conf"] if pred else None,
+        "overall_conf": pred["overall_conf"] if pred else None,
+        "under_over": under_over,
         "home_form_dots": [r["won"] for r in h8["recent_8"][:5]],
         "away_form_dots": [r["won"] for r in a8["recent_8"][:5]],
         "home_last8": h8["recent_8"],
