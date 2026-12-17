@@ -1,85 +1,153 @@
-"""
-SQLite (WAL mode) database helper for the Global Basketball Predictor.
-Excludes USA, China, Brazil, Australia, Korea, and Japan.
-Focuses predictions strictly on Halftime (H1) and Full-Time + OT Overs.
-"""
 import os
 import sqlite3
 from pathlib import Path
 
-DB_PATH = os.getenv("DB_PATH", "basketball_tracker.db")
+DB_PATH = Path(__file__).resolve().parent / "hoops_matrix.db"
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 
 
-def get_conn() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA foreign_keys=ON;")
-    return conn
+class _CursorWrapper:
+    def __init__(self, cursor, is_postgres: bool):
+        self._cursor = cursor
+        self._is_postgres = is_postgres
+
+    def _adapt_sql(self, sql: str) -> str:
+        if not self._is_postgres:
+            return sql
+        adapted = sql.replace("?", "%s")
+        adapted = adapted.replace("datetime('now')", "NOW()")
+        return adapted
+
+    def _adapt_params(self, params):
+        if params is None:
+            return None
+        if isinstance(params, dict):
+            return {k: (f"%({k})s" if False else v) for k, v in params.items()}
+        return params
+
+    def execute(self, sql: str, params=()):
+        q = self._adapt_sql(sql)
+        if self._is_postgres and isinstance(params, dict):
+            # Convert :name placeholders to %(name)s for psycopg
+            import re
+            q = re.sub(r":([a-zA-Z0-9_]+)", r"%(\1)s", q)
+        self._cursor.execute(q, params if params else ())
+        return self
+
+    def executemany(self, sql: str, seq_of_params):
+        q = self._adapt_sql(sql)
+        if self._is_postgres:
+            import re
+            q = re.sub(r":([a-zA-Z0-9_]+)", r"%(\1)s", q)
+        self._cursor.executemany(q, seq_of_params)
+        return self
+
+    def fetchone(self):
+        row = self._cursor.fetchone()
+        if row is None or not self._is_postgres:
+            return row
+        cols = [d[0] for d in self._cursor.description]
+        return dict(zip(cols, row))
+
+    def fetchall(self):
+        rows = self._cursor.fetchall()
+        if not rows or not self._is_postgres:
+            return rows
+        cols = [d[0] for d in self._cursor.description]
+        return [dict(zip(cols, r)) for r in rows]
 
 
-def init_db() -> None:
+class _ConnWrapper:
+    def __init__(self, conn, is_postgres: bool):
+        self._conn = conn
+        self.is_postgres = is_postgres
+        if not is_postgres:
+            self._conn.row_factory = sqlite3.Row
+
+    def cursor(self):
+        return _CursorWrapper(self._conn.cursor(), self.is_postgres)
+
+    def execute(self, sql: str, params=()):
+        return self.cursor().execute(sql, params)
+
+    def executemany(self, sql: str, seq_of_params):
+        return self.cursor().executemany(sql, seq_of_params)
+
+    def commit(self):
+        self._conn.commit()
+
+    def close(self):
+        self._conn.close()
+
+
+def get_conn():
+    if DATABASE_URL:
+        try:
+            import psycopg
+            conn = psycopg.connect(DATABASE_URL)
+            return _ConnWrapper(conn, True)
+        except ImportError:
+            import psycopg2
+            conn = psycopg2.connect(DATABASE_URL)
+            return _ConnWrapper(conn, True)
+    conn = sqlite3.connect(DB_PATH)
+    return _ConnWrapper(conn, False)
+
+
+def init_db():
     conn = get_conn()
-    cur = conn.cursor()
-
-    cur.executescript(
-        """
+    conn.execute("""
         CREATE TABLE IF NOT EXISTS games (
             game_id INTEGER PRIMARY KEY,
             league_id INTEGER,
-            league_name TEXT NOT NULL,
+            league_name TEXT,
             country TEXT,
             season TEXT,
-            game_date TEXT NOT NULL,
+            game_date TEXT,
             status_short TEXT,
             status_long TEXT,
-            home_team_id INTEGER NOT NULL,
-            home_team_name TEXT NOT NULL,
-            away_team_id INTEGER NOT NULL,
-            away_team_name TEXT NOT NULL,
+            home_team_id INTEGER,
+            home_team_name TEXT,
+            away_team_id INTEGER,
+            away_team_name TEXT,
             home_q1 INTEGER,
             home_q2 INTEGER,
             home_q3 INTEGER,
             home_q4 INTEGER,
-            home_ot INTEGER DEFAULT 0,
+            home_ot INTEGER,
             home_total INTEGER,
             away_q1 INTEGER,
             away_q2 INTEGER,
             away_q3 INTEGER,
             away_q4 INTEGER,
-            away_ot INTEGER DEFAULT 0,
+            away_ot INTEGER,
             away_total INTEGER,
-            updated_at TEXT DEFAULT (datetime('now'))
-        );
+            updated_at TEXT
+        )
+    """)
 
-        CREATE INDEX IF NOT EXISTS idx_games_date ON games(game_date);
-        CREATE INDEX IF NOT EXISTS idx_games_teams ON games(home_team_id, away_team_id);
-        CREATE INDEX IF NOT EXISTS idx_games_status ON games(status_short);
-
+    conn.execute("""
         CREATE TABLE IF NOT EXISTS predictions (
             game_id INTEGER PRIMARY KEY,
-            league_name TEXT NOT NULL,
+            league_name TEXT,
             country TEXT,
-            home_team TEXT NOT NULL,
-            away_team TEXT NOT NULL,
-            game_date TEXT NOT NULL,
+            home_team TEXT,
+            away_team TEXT,
+            game_date TEXT,
             status_short TEXT,
-
             h1_home_proj REAL,
             h1_away_proj REAL,
             h1_total_proj REAL,
             h1_line REAL,
             h1_pick TEXT,
             h1_conf REAL,
-            h1_available INTEGER DEFAULT 1,
-
+            h1_available INTEGER,
             ft_home_proj REAL,
             ft_away_proj REAL,
             ft_total_proj REAL,
             ft_line REAL,
             ft_pick TEXT,
             ft_conf REAL,
-
             overall_conf REAL,
             matrix_index REAL,
             prob_1 INTEGER,
@@ -92,84 +160,42 @@ def init_db() -> None:
             total_line_default REAL,
             home_line_default REAL,
             away_line_default REAL,
-
             h2h_sample INTEGER,
             home_last5_sample INTEGER,
             away_last5_sample INTEGER,
-            rank_tier TEXT,
-            computed_at TEXT DEFAULT (datetime('now')),
-            FOREIGN KEY (game_id) REFERENCES games(game_id) ON DELETE CASCADE
-        );
-        """
-    )
-
-    # Ensure backward-compatible columns if upgrading an existing DB
-    existing_cols = {
-        row[1] for row in conn.execute("PRAGMA table_info(predictions)").fetchall()
-    }
-    extra_cols = {
-        "matrix_index": "REAL",
-        "prob_1": "INTEGER",
-        "prob_x": "INTEGER",
-        "prob_2": "INTEGER",
-        "calc_form_home": "REAL",
-        "calc_form_away": "REAL",
-        "team_power_home": "REAL",
-        "team_power_away": "REAL",
-        "total_line_default": "REAL",
-        "home_line_default": "REAL",
-        "away_line_default": "REAL",
-    }
-    for col, col_type in extra_cols.items():
-        if col not in existing_cols:
-            conn.execute(f"ALTER TABLE predictions ADD COLUMN {col} {col_type}")
-
-    conn.commit()
-    conn.close()
-
-
-def upsert_game(g: dict) -> None:
-    conn = get_conn()
-    conn.execute(
-        """
-        INSERT INTO games (
-            game_id, league_id, league_name, country, season, game_date,
-            status_short, status_long,
-            home_team_id, home_team_name, away_team_id, away_team_name,
-            home_q1, home_q2, home_q3, home_q4, home_ot, home_total,
-            away_q1, away_q2, away_q3, away_q4, away_ot, away_total,
-            updated_at
-        ) VALUES (
-            :game_id, :league_id, :league_name, :country, :season, :game_date,
-            :status_short, :status_long,
-            :home_team_id, :home_team_name, :away_team_id, :away_team_name,
-            :home_q1, :home_q2, :home_q3, :home_q4, :home_ot, :home_total,
-            :away_q1, :away_q2, :away_q3, :away_q4, :away_ot, :away_total,
-            datetime('now')
+            rank_tier TEXT
         )
-        ON CONFLICT(game_id) DO UPDATE SET
-            status_short = excluded.status_short,
-            status_long  = excluded.status_long,
-            home_q1      = COALESCE(excluded.home_q1, games.home_q1),
-            home_q2      = COALESCE(excluded.home_q2, games.home_q2),
-            home_q3      = COALESCE(excluded.home_q3, games.home_q3),
-            home_q4      = COALESCE(excluded.home_q4, games.home_q4),
-            home_ot      = COALESCE(excluded.home_ot, games.home_ot),
-            home_total   = COALESCE(excluded.home_total, games.home_total),
-            away_q1      = COALESCE(excluded.away_q1, games.away_q1),
-            away_q2      = COALESCE(excluded.away_q2, games.away_q2),
-            away_q3      = COALESCE(excluded.away_q3, games.away_q3),
-            away_q4      = COALESCE(excluded.away_q4, games.away_q4),
-            away_ot      = COALESCE(excluded.away_ot, games.away_ot),
-            away_total   = COALESCE(excluded.away_total, games.away_total),
-            updated_at   = datetime('now');
-        """,
-        g,
-    )
+    """)
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS prediction_ledger (
+            game_id INTEGER PRIMARY KEY,
+            game_date TEXT,
+            league_name TEXT,
+            country TEXT,
+            home_team TEXT,
+            away_team TEXT,
+            h1_line REAL,
+            h1_pick TEXT,
+            h1_conf REAL,
+            ft_line REAL,
+            ft_pick TEXT,
+            ft_conf REAL,
+            matrix_index REAL,
+            prob_1 INTEGER,
+            prob_x INTEGER,
+            prob_2 INTEGER,
+            actual_h1_total INTEGER,
+            actual_ft_total INTEGER,
+            actual_home_total INTEGER,
+            actual_away_total INTEGER,
+            h1_result TEXT DEFAULT 'PENDING',
+            ft_result TEXT DEFAULT 'PENDING',
+            status_short TEXT DEFAULT 'NS',
+            captured_at TEXT,
+            settled_at TEXT
+        )
+    """)
+
     conn.commit()
     conn.close()
-
-
-if __name__ == "__main__":
-    init_db()
-    print(f"Database initialized at {Path(DB_PATH).resolve()}")
