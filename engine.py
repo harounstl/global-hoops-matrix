@@ -5,11 +5,16 @@ Computes INDEX, 1 / X / 2 probabilities, Calculated Form, Team Power,
 and last-8 match history for the match-detail view.
 Never treats missing/None quarter values as 0 points.
 """
+from datetime import datetime, timezone
 import math
 from db import get_conn, init_db
 
 HOME_ADV_FT = 2.6
 HOME_ADV_H1 = 1.4
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _mean(vals):
@@ -229,6 +234,96 @@ def _compute_matrix_metrics(h_data: dict, a_data: dict, ft_h_proj: float, ft_a_p
     }
 
 
+def _sync_ledger(conn, results: list):
+    now_str = _now_iso()
+    for r in results:
+        existing = conn.execute(
+            "SELECT game_id, ft_result FROM prediction_ledger WHERE game_id = ?",
+            (r["game_id"],),
+        ).fetchone()
+        if not existing:
+            conn.execute(
+                """
+                INSERT INTO prediction_ledger (
+                    game_id, game_date, league_name, country, home_team, away_team,
+                    h1_line, h1_pick, h1_conf, ft_line, ft_pick, ft_conf,
+                    matrix_index, prob_1, prob_x, prob_2,
+                    h1_result, ft_result, status_short, captured_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 'PENDING', ?, ?)
+                """,
+                (
+                    r["game_id"], r["game_date"], r["league_name"], r["country"],
+                    r["home_team"], r["away_team"], r["h1_line"], r["h1_pick"], r["h1_conf"],
+                    r["ft_line"], r["ft_pick"], r["ft_conf"], r["matrix_index"],
+                    r["prob_1"], r["prob_x"], r["prob_2"], r["status_short"], now_str,
+                ),
+            )
+        elif existing["ft_result"] == "PENDING":
+            conn.execute(
+                """
+                UPDATE prediction_ledger
+                SET h1_line = ?, h1_pick = ?, h1_conf = ?,
+                    ft_line = ?, ft_pick = ?, ft_conf = ?,
+                    matrix_index = ?, prob_1 = ?, prob_x = ?, prob_2 = ?,
+                    status_short = ?
+                WHERE game_id = ?
+                """,
+                (
+                    r["h1_line"], r["h1_pick"], r["h1_conf"],
+                    r["ft_line"], r["ft_pick"], r["ft_conf"],
+                    r["matrix_index"], r["prob_1"], r["prob_x"], r["prob_2"],
+                    r["status_short"], r["game_id"],
+                ),
+            )
+
+    pending = conn.execute(
+        """
+        SELECT l.game_id, l.h1_line, l.ft_line,
+               g.home_q1, g.home_q2, g.away_q1, g.away_q2,
+               g.home_total, g.away_total
+        FROM prediction_ledger l
+        JOIN games g ON g.game_id = l.game_id
+        WHERE g.status_short = 'FT'
+          AND l.ft_result = 'PENDING'
+        """
+    ).fetchall()
+
+    for p in pending:
+        ft_tot = (
+            p["home_total"] + p["away_total"]
+            if None not in (p["home_total"], p["away_total"])
+            else None
+        )
+        h1_tot = (
+            p["home_q1"] + p["home_q2"] + p["away_q1"] + p["away_q2"]
+            if None not in (p["home_q1"], p["home_q2"], p["away_q1"], p["away_q2"])
+            else None
+        )
+        ft_res = "PENDING"
+        if ft_tot is not None and p["ft_line"] is not None:
+            ft_res = "WIN" if ft_tot > p["ft_line"] else ("PUSH" if ft_tot == p["ft_line"] else "LOSS")
+
+        h1_res = "PENDING"
+        if h1_tot is not None and p["h1_line"] is not None:
+            h1_res = "WIN" if h1_tot > p["h1_line"] else ("PUSH" if h1_tot == p["h1_line"] else "LOSS")
+
+        conn.execute(
+            """
+            UPDATE prediction_ledger
+            SET actual_h1_total = ?,
+                actual_ft_total = ?,
+                actual_home_total = ?,
+                actual_away_total = ?,
+                h1_result = ?,
+                ft_result = ?,
+                status_short = 'FT',
+                settled_at = ?
+            WHERE game_id = ?
+            """,
+            (h1_tot, ft_tot, p["home_total"], p["away_total"], h1_res, ft_res, now_str, p["game_id"]),
+        )
+
+
 def compute_predictions() -> list:
     init_db()
     conn = get_conn()
@@ -366,6 +461,8 @@ def compute_predictions() -> list:
         """,
         results,
     )
+
+    _sync_ledger(conn, results)
     conn.commit()
     conn.close()
     return results
