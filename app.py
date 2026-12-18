@@ -7,7 +7,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from db import get_conn, init_db
-from engine import compute_predictions, get_match_detail
+from engine import compute_predictions, compute_side_potential_ft_over, get_match_detail
 from fetcher import sync_all
 
 app = FastAPI(title="Global Hoops Matrix")
@@ -73,7 +73,17 @@ def api_predictions(
     rows = conn.execute("SELECT * FROM predictions").fetchall()
     conn.close()
 
-    items = [dict(r) for r in rows]
+    items = []
+    for r in rows:
+        item = dict(r)
+        item["home_potential_ft_over"] = compute_side_potential_ft_over(
+            item.get("ft_line"), item.get("matrix_index"), item.get("prob_1"), item.get("prob_2"), is_home=True
+        )
+        item["away_potential_ft_over"] = compute_side_potential_ft_over(
+            item.get("ft_line"), item.get("matrix_index"), item.get("prob_2"), item.get("prob_1"), is_home=False
+        )
+        items.append(item)
+
     tier_upper = (tier or "OVERALL").upper()
     if tier_upper == "TOP_5":
         items = items[:5]
@@ -141,7 +151,8 @@ def export_ledger():
     output = io.StringIO()
     columns = [
         "game_id", "game_date", "league_name", "country", "home_team", "away_team",
-        "h1_line", "h1_pick", "h1_conf", "ft_line", "ft_pick", "ft_conf",
+        "h1_line", "h1_pick", "h1_conf", "ft_line", "ft_pick",
+        "HOME POTENTIAL FT OVER", "AWAY POTENTIAL FT OVER", "ft_conf",
         "matrix_index", "prob_1", "prob_x", "prob_2",
         "actual_h1_total", "actual_ft_total", "actual_home_total", "actual_away_total",
         "h1_result", "ft_result", "status_short", "captured_at", "settled_at",
@@ -149,7 +160,14 @@ def export_ledger():
     writer = csv.DictWriter(output, fieldnames=columns, extrasaction="ignore")
     writer.writeheader()
     for r in rows:
-        writer.writerow(dict(r))
+        row = dict(r)
+        row["HOME POTENTIAL FT OVER"] = row.get("home_potential_ft_over") or compute_side_potential_ft_over(
+            row.get("ft_line"), row.get("matrix_index"), row.get("prob_1"), row.get("prob_2"), is_home=True
+        )
+        row["AWAY POTENTIAL FT OVER"] = row.get("away_potential_ft_over") or compute_side_potential_ft_over(
+            row.get("ft_line"), row.get("matrix_index"), row.get("prob_2"), row.get("prob_1"), is_home=False
+        )
+        writer.writerow(row)
 
     output.seek(0)
     return StreamingResponse(
