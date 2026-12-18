@@ -9,6 +9,7 @@ from fastapi.staticfiles import StaticFiles
 from db import get_conn, init_db
 from engine import compute_predictions, compute_side_potential_ft_over, get_match_detail
 from fetcher import sync_all
+from filters import is_women_fixture
 
 app = FastAPI(title="Global Hoops Matrix")
 
@@ -36,12 +37,11 @@ def on_startup():
 
 @app.get("/")
 def serve_index():
-    candidates = [
+    for candidate in (
         BASE_DIR / "index.html",
         BASE_DIR / "templates" / "index.html",
         BASE_DIR / "static" / "index.html",
-    ]
-    for candidate in candidates:
+    ):
         if candidate.exists():
             return FileResponse(str(candidate))
     raise HTTPException(status_code=404, detail="index.html not found")
@@ -52,14 +52,13 @@ def api_live():
     init_db()
     conn = get_conn()
     rows = conn.execute(
-        """
-        SELECT * FROM games
-        WHERE status_short != 'FT'
-        ORDER BY game_date ASC
-        """
+        "SELECT * FROM games WHERE status_short != 'FT' ORDER BY game_date ASC"
     ).fetchall()
     conn.close()
-    return [dict(r) for r in rows]
+    return [
+        dict(r) for r in rows
+        if not is_women_fixture(r["league_name"], r["home_team_name"], r["away_team_name"], r["league_id"])
+    ]
 
 
 @app.get("/api/predictions")
@@ -76,11 +75,13 @@ def api_predictions(
     items = []
     for r in rows:
         item = dict(r)
+        if is_women_fixture(item.get("league_name"), item.get("home_team"), item.get("away_team")):
+            continue
         item["home_potential_ft_over"] = compute_side_potential_ft_over(
-            item.get("ft_line"), item.get("matrix_index"), item.get("prob_1"), item.get("prob_2"), is_home=True
+            item.get("ft_line"), item.get("matrix_index"), item.get("prob_1"), item.get("prob_2"), True
         )
         item["away_potential_ft_over"] = compute_side_potential_ft_over(
-            item.get("ft_line"), item.get("matrix_index"), item.get("prob_2"), item.get("prob_1"), is_home=False
+            item.get("ft_line"), item.get("matrix_index"), item.get("prob_2"), item.get("prob_1"), False
         )
         items.append(item)
 
@@ -107,7 +108,6 @@ def api_predictions(
         items.sort(key=lambda x: x.get("ft_conf") or 0, reverse=True)
     else:
         items.sort(key=lambda x: x.get("overall_conf") or 0, reverse=True)
-
     return items
 
 
@@ -129,18 +129,6 @@ def api_sync():
         raise HTTPException(status_code=500, detail=str(exc))
 
 
-@app.get("/api/ledger")
-def api_ledger(limit: int = Query(default=100, ge=1, le=500)):
-    init_db()
-    conn = get_conn()
-    rows = conn.execute(
-        "SELECT * FROM prediction_ledger ORDER BY captured_at DESC LIMIT ?",
-        (limit,),
-    ).fetchall()
-    conn.close()
-    return [dict(r) for r in rows]
-
-
 @app.get("/api/export-ledger")
 def export_ledger():
     init_db()
@@ -155,18 +143,21 @@ def export_ledger():
         "HOME POTENTIAL FT OVER", "AWAY POTENTIAL FT OVER", "ft_conf",
         "matrix_index", "prob_1", "prob_x", "prob_2",
         "actual_h1_total", "actual_ft_total", "actual_home_total", "actual_away_total",
-        "h1_result", "ft_result", "status_short", "captured_at", "settled_at",
+        "h1_result", "ft_result", "status_short", "captured_at", "settled_at", "REMARKS",
     ]
     writer = csv.DictWriter(output, fieldnames=columns, extrasaction="ignore")
     writer.writeheader()
     for r in rows:
         row = dict(r)
+        if is_women_fixture(row.get("league_name"), row.get("home_team"), row.get("away_team")):
+            continue
         row["HOME POTENTIAL FT OVER"] = row.get("home_potential_ft_over") or compute_side_potential_ft_over(
-            row.get("ft_line"), row.get("matrix_index"), row.get("prob_1"), row.get("prob_2"), is_home=True
+            row.get("ft_line"), row.get("matrix_index"), row.get("prob_1"), row.get("prob_2"), True
         )
         row["AWAY POTENTIAL FT OVER"] = row.get("away_potential_ft_over") or compute_side_potential_ft_over(
-            row.get("ft_line"), row.get("matrix_index"), row.get("prob_2"), row.get("prob_1"), is_home=False
+            row.get("ft_line"), row.get("matrix_index"), row.get("prob_2"), row.get("prob_1"), False
         )
+        row["REMARKS"] = row.get("remarks") or ""
         writer.writerow(row)
 
     output.seek(0)
