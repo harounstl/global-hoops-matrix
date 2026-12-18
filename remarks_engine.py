@@ -7,6 +7,8 @@ import urllib.request
 API_SPORTS_KEY = os.getenv("API_SPORTS_KEY", "").strip()
 API_SPORTS_BASE = os.getenv("API_SPORTS_BASE", "https://v1.basketball.api-sports.io").rstrip("/")
 CACHE_TTL_HOURS = int(os.getenv("REMARKS_CACHE_TTL_HOURS", "18"))
+MIN_LAST3_GAP_MARGIN = float(os.getenv("MIN_LAST3_GAP_MARGIN", "-8.0"))
+MAX_MARKET_DISCOUNT = float(os.getenv("MAX_MARKET_DISCOUNT", "-4.0"))
 
 
 def _now_utc() -> datetime:
@@ -87,27 +89,27 @@ def _season_for_date(game_date: str | None) -> str:
     return f"{start_year}-{start_year + 1}"
 
 
-def _fetch_team_record_summary(conn, league_id, team_id, game_date: str | None, allow_api: bool = False):
+def get_team_last3_record(conn, league_id, team_id, game_date: str | None, allow_api: bool = False) -> dict | None:
     if not team_id:
         return None
     season = _season_for_date(game_date)
-    cache_key = f"team_rec:{league_id}:{team_id}:{season}"
+    cache_key = f"team_l3:{league_id}:{team_id}:{season}"
     cached = _read_cache(conn, cache_key)
     if cached is not None:
         return cached
 
-    # First derive from local FT games already in DB
     rows = conn.execute(
         """
         SELECT home_team_id, away_team_id, home_total, away_total
         FROM games
         WHERE status_short = 'FT'
+          AND game_date < ?
           AND (home_team_id = ? OR away_team_id = ?)
           AND home_total IS NOT NULL AND away_total IS NOT NULL
         ORDER BY game_date DESC
-        LIMIT 8
+        LIMIT 3
         """,
-        (team_id, team_id),
+        (game_date or "9999-12-31", team_id, team_id),
     ).fetchall()
 
     if rows:
@@ -126,16 +128,9 @@ def _fetch_team_record_summary(conn, league_id, team_id, game_date: str | None, 
         return None
 
     data = _fetch_api_json("games", {"league": league_id, "season": season, "team": team_id})
-    games = (data or {}).get("response") or []
-    ft_games = [
-        g for g in games
-        if ((g.get("status") or {}).get("short") == "FT")
-    ][-8:]
-    if not ft_games:
-        return None
-
+    games = [g for g in ((data or {}).get("response") or []) if (g.get("status") or {}).get("short") == "FT"][-3:]
     pts_for, pts_ag = [], []
-    for g in ft_games:
+    for g in games:
         teams = g.get("teams") or {}
         scores = g.get("scores") or {}
         h_id = (teams.get("home") or {}).get("id")
@@ -163,52 +158,78 @@ def _fetch_team_record_summary(conn, league_id, team_id, game_date: str | None, 
     return summary
 
 
-def build_auto_remark(
+def _parse_line(pot_str: str | None) -> float | None:
+    if not pot_str:
+        return None
+    parts = pot_str.replace("O", "", 1).strip().split()
+    if not parts:
+        return None
+    try:
+        return float(parts[0])
+    except ValueError:
+        return None
+
+
+def evaluate_fixture_gate(
     conn,
     row: dict,
     home_pot: str,
     away_pot: str,
     allow_api_lookup: bool = False,
-) -> str:
+) -> dict:
     idx = float(row.get("matrix_index") or 0.0)
     p1 = float(row.get("prob_1") or 50.0)
     p2 = float(row.get("prob_2") or 50.0)
     ft_line = float(row.get("ft_line") or 0.0)
-    h_n = int(row.get("home_last5_sample") or 0)
-    a_n = int(row.get("away_last5_sample") or 0)
-    h2h_n = int(row.get("h2h_sample") or 0)
+    market_line = row.get("market_line")
+    market_line_val = float(market_line) if market_line is not None else None
 
-    if idx >= 6.0 and p1 >= 60:
-        tier = "STRONG_HOME"
-        side_note = f"Home lean ({home_pot})"
-    elif idx <= -6.0 and p2 >= 58:
-        tier = "STRONG_AWAY"
-        side_note = f"Away lean ({away_pot})"
-    elif abs(idx) <= 2.0:
-        tier = "BALANCED"
-        side_note = f"Tight split (H:{home_pot} / A:{away_pot})"
-    elif idx > 2.0:
-        tier = "MOD_HOME"
-        side_note = f"Mod Home ({home_pot})"
-    else:
-        tier = "MOD_AWAY"
-        side_note = f"Mod Away ({away_pot})"
+    favor_home = idx >= 0
+    target_pot = home_pot if favor_home else away_pot
+    target_line = _parse_line(target_pot) or (ft_line / 2.0)
+    fav_prob = p1 if favor_home else p2
 
-    sample_tag = "LIVE_4PLUS" if (h_n >= 4 and a_n >= 4) else f"SEED_{min(h_n, a_n)}of4"
-    parts = [f"AUTO[{tier}/{sample_tag}]", f"IDX {idx:+.2f}", f"1:{p1:.0f}% 2:{p2:.0f}%", f"FT {ft_line:.1f}", side_note]
+    h_l3 = get_team_last3_record(conn, row.get("league_id"), row.get("home_team_id"), row.get("game_date"), allow_api_lookup)
+    a_l3 = get_team_last3_record(conn, row.get("league_id"), row.get("away_team_id"), row.get("game_date"), allow_api_lookup)
+    target_l3 = h_l3 if favor_home else a_l3
 
-    if h2h_n > 0:
-        parts.append(f"H2H:{h2h_n}")
+    reasons = []
+    blocked = False
 
-    h_rec = _fetch_team_record_summary(
-        conn, row.get("league_id"), row.get("home_team_id"), row.get("game_date"), allow_api=allow_api_lookup
+    market_tag = "NO_MKT"
+    if market_line_val is not None:
+        gap = round(market_line_val - target_line, 1)
+        if gap <= MAX_MARKET_DISCOUNT:
+            market_tag = f"MKT_DISCOUNT({gap:+.1f})"
+            if fav_prob < 62:
+                blocked = True
+                reasons.append("market_discount_low_prob")
+        elif gap >= 2.0:
+            market_tag = f"MKT_ABOVE({gap:+.1f})"
+        else:
+            market_tag = f"MKT_ALIGNED({gap:+.1f})"
+
+    l3_tag = "L3_NONE"
+    if target_l3 and target_l3.get("n", 0) > 0:
+        l3_avg = float(target_l3["avg_for"])
+        l3_gap = round(l3_avg - target_line, 1)
+        l3_tag = f"L3({l3_avg:.1f}/{target_l3['avg_ag']:.1f},gap={l3_gap:+.1f})"
+        if l3_gap <= MIN_LAST3_GAP_MARGIN:
+            blocked = True
+            reasons.append("last3_below_target")
+    elif market_line_val is None and fav_prob < 55:
+        blocked = True
+        reasons.append("no_l3_weak_edge")
+
+    decision = "BLOCKED" if blocked else "KEEP"
+    side_label = "HOME" if favor_home else "AWAY"
+    tier = "STRONG_HOME" if (favor_home and idx >= 6.0 and p1 >= 60) else (
+        "STRONG_AWAY" if (not favor_home and idx <= -6.0 and p2 >= 58) else "MATRIX_LEAN"
     )
-    a_rec = _fetch_team_record_summary(
-        conn, row.get("league_id"), row.get("away_team_id"), row.get("game_date"), allow_api=allow_api_lookup
-    )
-    if h_rec and a_rec:
-        parts.append(
-            f"Form {h_rec['avg_for']}/{h_rec['avg_ag']} vs {a_rec['avg_for']}/{a_rec['avg_ag']} ({h_rec['source']})"
-        )
 
-    return " | ".join(parts)
+    reason_str = ",".join(reasons) if reasons else "passed_gate"
+    remark = (
+        f"{decision}[{tier}/{side_label}] | IDX {idx:+.2f} | 1:{p1:.0f}% 2:{p2:.0f}% | "
+        f"Target {target_pot} | {market_tag} | {l3_tag} | {reason_str}"
+    )
+    return {"blocked": blocked, "decision": decision, "remarks": remark}
