@@ -36,10 +36,15 @@ def on_startup():
 
 @app.get("/")
 def serve_index():
-    index_file = BASE_DIR / "index.html"
-    if not index_file.exists():
-        raise HTTPException(status_code=404, detail="index.html not found")
-    return FileResponse(str(index_file))
+    candidates = [
+        BASE_DIR / "index.html",
+        BASE_DIR / "templates" / "index.html",
+        BASE_DIR / "static" / "index.html",
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return FileResponse(str(candidate))
+    raise HTTPException(status_code=404, detail="index.html not found")
 
 
 @app.get("/api/live")
