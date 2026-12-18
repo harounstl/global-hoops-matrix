@@ -3,66 +3,177 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Shao Basktball Matrix — Halftime &amp; Full-Time Overs</title>
-  <link rel="stylesheet" href="/static/styles.css" />
+  <title>Global Hoops Matrix — 1H &amp; FT Overs</title>
+  <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <div class="logo-dot"></div>
+      <span class="dot"></span>
       <div>
-        <h1>Shao Basktball Matrix</h1>
+        <h1>Global Hoops Matrix</h1>
         <p class="subtitle">1H &amp; FT (+ OT) Overs &bull; Matrix INDEX &amp; 1/X/2 &bull; Excludes USA, China, Brazil, Australia, Korea &amp; Japan</p>
       </div>
     </div>
     <div class="actions">
       <span id="last-sync" class="sync-badge">Ready</span>
+      <button id="notif-toggle-btn" class="btn-secondary" type="button">24h Log (<span id="notif-count">0</span>)</button>
+      <a href="/api/export-ledger" class="btn-secondary" style="text-decoration:none;display:inline-flex;align-items:center;">CSV Ledger</a>
       <button id="sync-btn" class="btn-primary">Sync Live Data</button>
     </div>
   </header>
 
   <main class="container">
-    <section class="live-strip">
+    <section class="live-section">
       <div class="section-head">
         <h2>Live &amp; Today's Scores</h2>
-        <span class="pill live-pill">AUTO-POLL</span>
+        <span class="pill-live">AUTO-POLL</span>
       </div>
       <div id="live-grid" class="live-grid"></div>
     </section>
 
-    <section class="tabs-bar">
-      <div class="tabs">
-        <button class="tab active" data-tier="top5">Top 5 Best</button>
-        <button class="tab" data-tier="top10">Top 10 Best</button>
-        <button class="tab" data-tier="all">Overall Slate</button>
-      </div>
-
-      <div class="controls-right">
-        <div class="sort-group" role="group" aria-label="Sort predictions">
-          <span class="sort-label">Sort:</span>
-          <button class="sort-btn active" data-sort="overall">Overall %</button>
-          <button class="sort-btn" data-sort="h1">1H Over %</button>
-          <button class="sort-btn" data-sort="ft">FT Over %</button>
+    <section class="predictions-section">
+      <div class="controls-bar">
+        <div class="tier-tabs" role="tablist">
+          <button class="tab-btn active" data-tier="TOP_5">Top 5 Best</button>
+          <button class="tab-btn" data-tier="TOP_10">Top 10 Best</button>
+          <button class="tab-btn" data-tier="OVERALL">Overall Slate</button>
         </div>
-        <input id="search-input" type="text" placeholder="Filter by team, league, or country..." />
+        <div class="filter-sort">
+          <label for="sort-select">Sort:</label>
+          <select id="sort-select">
+            <option value="overall">Overall %</option>
+            <option value="h1">1H Over %</option>
+            <option value="ft">FT Over %</option>
+          </select>
+          <input id="search-input" type="search" placeholder="Filter by team, league, or country..." />
+        </div>
       </div>
-    </section>
 
-    <section id="predictions-container" class="matrix-feed"></section>
+      <div id="predictions-list" class="predictions-list"></div>
+    </section>
   </main>
 
+  <!-- 24h Temporary Notification / Snapshot Recording Panel -->
+  <section id="notif-panel" class="container hidden" style="margin-bottom: 16px;">
+    <div class="analytics-card">
+      <div class="section-head">
+        <h3>24h Captured Fixtures &amp; Index Snapshots</h3>
+        <button id="clear-notif-btn" class="follow-btn" type="button">Clear all</button>
+      </div>
+      <div id="notif-list"></div>
+    </div>
+  </section>
+
   <!-- Match Detail Drawer / Modal -->
-  <div id="match-detail-backdrop" class="detail-backdrop hidden" aria-hidden="true">
-    <aside id="match-detail-panel" class="detail-panel" role="dialog" aria-modal="true" aria-labelledby="detail-match-title">
-      <div class="detail-topbar">
-        <span id="detail-league-label" class="detail-league-tag">LEAGUE</span>
-        <div class="detail-topbar-actions">
-          <button id="follow-match-btn" class="follow-btn" type="button">&#9734; Follow match</button>
-          <button id="close-detail-btn" class="close-detail-btn" type="button" aria-label="Close detail">&times;</button>
+  <div id="detail-backdrop" class="drawer-backdrop hidden">
+    <aside id="match-drawer" class="drawer" role="dialog" aria-modal="true">
+      <div class="drawer-top">
+        <span id="drawer-league" class="drawer-league">League</span>
+        <div class="drawer-top-actions">
+          <button id="drawer-follow-btn" class="follow-btn" type="button">&#9734; Follow match</button>
+          <button id="drawer-log24-btn" class="follow-btn" type="button">+ 24h Log</button>
+          <button id="drawer-close-btn" class="close-btn" type="button" aria-label="Close">&times;</button>
         </div>
       </div>
 
-      <div id="detail-body" class="detail-body"></div>
+      <div class="scoreboard-hero">
+        <div class="hero-meta" id="drawer-meta">Date &bull; Time</div>
+        <div class="hero-teams">
+          <div class="hero-team">
+            <div class="team-badge" id="drawer-home-badge">HM</div>
+            <div class="hero-team-name" id="drawer-home-name">Home</div>
+          </div>
+          <div class="hero-center">
+            <div class="hero-score" id="drawer-score">- : -</div>
+            <div class="hero-status" id="drawer-status">Scheduled</div>
+          </div>
+          <div class="hero-team">
+            <div class="team-badge" id="drawer-away-badge">AW</div>
+            <div class="hero-team-name" id="drawer-away-name">Away</div>
+          </div>
+        </div>
+        <div class="hero-tip-pill" id="drawer-tip-pill">Tip: -</div>
+      </div>
+
+      <div class="analytics-card">
+        <div class="card-title-row">
+          <span class="brain-icon">&#129504;</span>
+          <h3>Matrix Analytics (1H &amp; FT Overs)</h3>
+        </div>
+
+        <div class="index-1x2-row">
+          <div class="index-box">
+            <div class="index-val" id="drawer-index">-</div>
+            <div class="index-lbl">INDEX</div>
+          </div>
+          <div class="prob-box">
+            <div class="prob-lbl">1</div>
+            <div class="prob-val" id="drawer-prob1">-</div>
+          </div>
+          <div class="prob-box">
+            <div class="prob-lbl">X</div>
+            <div class="prob-val" id="drawer-probx">-</div>
+          </div>
+          <div class="prob-box">
+            <div class="prob-lbl">2</div>
+            <div class="prob-val" id="drawer-prob2">-</div>
+          </div>
+        </div>
+
+        <div class="metric-slider-block">
+          <div class="metric-ends">
+            <span id="drawer-form-home">-</span>
+            <span class="metric-title">Calculated Form</span>
+            <span id="drawer-form-away">-</span>
+          </div>
+          <div class="slider-track">
+            <div class="slider-fill" id="drawer-form-bar"></div>
+          </div>
+        </div>
+
+        <div class="metric-slider-block">
+          <div class="metric-ends">
+            <span id="drawer-power-home">-</span>
+            <span class="metric-title">Team Power</span>
+            <span id="drawer-power-away">-</span>
+          </div>
+          <div class="slider-track">
+            <div class="slider-fill" id="drawer-power-bar"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="analytics-card">
+        <div class="card-title-row">
+          <span class="ball-icon">&#127936;</span>
+          <h3>Points Under/Over</h3>
+        </div>
+        <div id="drawer-uo-sliders"></div>
+      </div>
+
+      <div class="analytics-card">
+        <div class="card-title-row">
+          <span class="cal-icon">&#128197;</span>
+          <h3>Last 8 Matches</h3>
+        </div>
+        <div class="last8-grid">
+          <div>
+            <div class="last8-col-head">
+              <span id="drawer-last8-home-name">Home</span>
+              <span class="dots-row" id="drawer-home-dots"></span>
+            </div>
+            <div id="drawer-home-last8"></div>
+          </div>
+          <div>
+            <div class="last8-col-head">
+              <span id="drawer-last8-away-name">Away</span>
+              <span class="dots-row" id="drawer-away-dots"></span>
+            </div>
+            <div id="drawer-away-last8"></div>
+          </div>
+        </div>
+      </div>
     </aside>
   </div>
 
