@@ -106,12 +106,15 @@ function renderNotifs() {
   listEl.innerHTML = items.map(i => {
     const hrsLeft = Math.max(0.1, ((TTL_24H_MS - (Date.now() - i.savedAt)) / 3600000)).toFixed(1);
     const snapText = i.latestSnapshot || i.note || "Tracked";
+    const pctSummary = (i.prob_1 != null && i.prob_2 != null)
+      ? ` • 1:${i.prob_1}% X:${i.prob_x ?? 3}% 2:${i.prob_2}%`
+      : "";
     return `
       <div class="last8-row" style="justify-content: space-between; cursor: pointer;" onclick="openMatchDetail(${i.game_id})">
         <div>
           <strong>${i.home_team}</strong> vs <strong>${i.away_team}</strong>
           <small class="q-line">(${i.kickoff || ""})</small>
-          <div class="q-line">${snapText}</div>
+          <div class="q-line">${snapText}${pctSummary}</div>
         </div>
         <span>
           <small class="q-line" style="margin-right:8px;">${hrsLeft}h left</small>
@@ -140,6 +143,11 @@ function captureSeenPredictions(items = []) {
       kickoff: formatEatTime(p.game_date),
       note: existing ? existing.note : snapshotNote,
       latestSnapshot: snapshotNote,
+      matrix_index: p.matrix_index,
+      prob_1: p.prob_1,
+      prob_x: p.prob_x,
+      prob_2: p.prob_2,
+      ft_conf: p.ft_conf,
       status_short: p.status_short || "NS",
       savedAt: existing ? existing.savedAt : now,
       autoCaptured: true,
@@ -179,6 +187,11 @@ function captureSeenLive(games = []) {
       kickoff: formatEatTime(g.game_date),
       note: existing ? existing.note : liveNote,
       latestSnapshot: liveNote,
+      matrix_index: existing?.matrix_index ?? null,
+      prob_1: existing?.prob_1 ?? null,
+      prob_x: existing?.prob_x ?? null,
+      prob_2: existing?.prob_2 ?? null,
+      ft_conf: existing?.ft_conf ?? null,
       status_short: g.status_short || "NS",
       savedAt: existing ? existing.savedAt : now,
       autoCaptured: true,
@@ -375,7 +388,6 @@ function renderUoSliders(uo) {
   const container = document.getElementById("drawer-uo-sliders");
   if (!container) return;
   if (!uo || !uo.total) {
-    const snap = activeDrawerSnapshot;
     container.innerHTML = `
       <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
         <p class="q-line" style="margin:0;">No prior match or H2H history yet. Follow or log this fixture in your 24h panel.</p>
@@ -477,12 +489,13 @@ async function openMatchDetail(gameId) {
       home_team: d.home_team,
       away_team: d.away_team,
       kickoff: formatEatTime(d.game_date),
-      note: d.has_history
-        ? `IDX ${formatIndex(d.matrix_index)} | ${d.ft_pick || "Tracked"}`
-        : "No history — watched fixture",
-      latestSnapshot: d.has_history
-        ? `IDX ${formatIndex(d.matrix_index)} • ${d.ft_pick || ""} (${d.ft_conf ?? 0}%)`
-        : "No prior history • Tracked in 24h log",
+      note: `IDX ${formatIndex(d.matrix_index)} | ${d.ft_pick || "Tracked"}`,
+      latestSnapshot: `IDX ${formatIndex(d.matrix_index)} • ${d.ft_pick || ""} (${d.ft_conf ?? 0}%)`,
+      matrix_index: d.matrix_index,
+      prob_1: d.prob_1,
+      prob_x: d.prob_x,
+      prob_2: d.prob_2,
+      ft_conf: d.ft_conf,
     };
 
     document.getElementById("drawer-league").textContent = `${d.country || ""} - ${d.league_name || ""}`;
@@ -498,15 +511,15 @@ async function openMatchDetail(gameId) {
     document.getElementById("drawer-score").textContent = hasScore ? `${d.home_total} : ${d.away_total}` : "- : -";
     document.getElementById("drawer-status").textContent = d.has_history
       ? (d.status_long || d.status_short || "Scheduled")
-      : "No history";
+      : `Pre-match baseline • ${d.status_short || "NS"}`;
 
     const tipPill = document.getElementById("drawer-tip-pill");
-    if (d.has_history && d.ft_pick) {
-      tipPill.textContent = `Tip: ${d.ft_pick} (${d.ft_conf}%)`;
-    } else if (d.has_history && d.h1_pick) {
-      tipPill.textContent = `Tip: ${d.h1_pick} (${d.h1_conf}%)`;
+    const idxLabel = `IDX ${formatIndex(d.matrix_index)}`;
+    const winPctLabel = `1:${formatPct(d.prob_1)} X:${formatPct(d.prob_x)} 2:${formatPct(d.prob_2)}`;
+    if (d.ft_pick && d.ft_conf !== null && d.ft_conf !== undefined) {
+      tipPill.textContent = `${idxLabel} • ${winPctLabel} • ${d.ft_pick} (${d.ft_conf}%)`;
     } else {
-      tipPill.textContent = "No prior history — Follow or Log to 24h panel";
+      tipPill.textContent = `${idxLabel} • ${winPctLabel}`;
     }
 
     document.getElementById("drawer-index").textContent = formatIndex(d.matrix_index);
