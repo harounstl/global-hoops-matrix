@@ -1,4 +1,5 @@
 import os
+import re
 import sqlite3
 from pathlib import Path
 
@@ -6,39 +7,27 @@ DB_PATH = Path(__file__).resolve().parent / "hoops_matrix.db"
 DATABASE_URL = os.getenv("https://gmrepginoqkynnwpqcnb.supabase.co", "").strip()
 
 
+def _adapt_sql(sql: str, is_postgres: bool) -> str:
+    if not is_postgres:
+        return sql
+    adapted = sql.replace("?", "%s")
+    adapted = adapted.replace("datetime('now')", "NOW()")
+    adapted = re.sub(r":([a-zA-Z0-9_]+)", r"%(\1)s", adapted)
+    return adapted
+
+
 class _CursorWrapper:
     def __init__(self, cursor, is_postgres: bool):
         self._cursor = cursor
         self._is_postgres = is_postgres
 
-    def _adapt_sql(self, sql: str) -> str:
-        if not self._is_postgres:
-            return sql
-        adapted = sql.replace("?", "%s")
-        adapted = adapted.replace("datetime('now')", "NOW()")
-        return adapted
-
-    def _adapt_params(self, params):
-        if params is None:
-            return None
-        if isinstance(params, dict):
-            return {k: (f"%({k})s" if False else v) for k, v in params.items()}
-        return params
-
     def execute(self, sql: str, params=()):
-        q = self._adapt_sql(sql)
-        if self._is_postgres and isinstance(params, dict):
-            # Convert :name placeholders to %(name)s for psycopg
-            import re
-            q = re.sub(r":([a-zA-Z0-9_]+)", r"%(\1)s", q)
-        self._cursor.execute(q, params if params else ())
+        q = _adapt_sql(sql, self._is_postgres)
+        self._cursor.execute(q, params if params is not None else ())
         return self
 
     def executemany(self, sql: str, seq_of_params):
-        q = self._adapt_sql(sql)
-        if self._is_postgres:
-            import re
-            q = re.sub(r":([a-zA-Z0-9_]+)", r"%(\1)s", q)
+        q = _adapt_sql(sql, self._is_postgres)
         self._cursor.executemany(q, seq_of_params)
         return self
 
