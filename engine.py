@@ -2,6 +2,7 @@
 Safe-side Halftime (H1) & Full-Time (+ OT) Overs prediction engine
 for global basketball (excluding USA, China, Brazil, Australia, Korea, and Japan).
 Computes INDEX, 1 / X / 2 probabilities, Calculated Form, Team Power,
+side-potential FT Over lines (HOME POTENTIAL FT OVER / AWAY POTENTIAL FT OVER),
 and last-8 match history for the match-detail view, using league-aware
 seeded pre-match calculations when fewer than 4 FT records exist.
 Never treats missing/None quarter values as 0 points.
@@ -47,6 +48,28 @@ def _over_line(projected_total: float, cushion: float = 2.5) -> float:
 
 def _half_step(val: float) -> float:
     return round(val * 2.0) / 2.0 - 0.5 if (round(val * 2.0) % 2 == 0) else round(val * 2.0) / 2.0
+
+
+def compute_side_potential_ft_over(
+    ft_line: float | None,
+    matrix_index: float | None,
+    prob_own: float | None,
+    prob_opp: float | None,
+    is_home: bool,
+) -> str:
+    if ft_line is None:
+        return ""
+    base_side = float(ft_line) / 2.0
+    idx = float(matrix_index or 0.0)
+    p_own = float(prob_own or 50.0)
+    p_opp = float(prob_opp or 50.0)
+    prob_edge = (p_own - p_opp) / 100.0
+    signed_idx = idx if is_home else -idx
+    adj_proj = base_side + (signed_idx * 0.12) + (prob_edge * 1.5)
+    safe_line = math.floor((adj_proj - 1.25) * 2.0) / 2.0
+    over_prob = 50.0 + (adj_proj - safe_line) * 6.0 + (prob_edge * 8.0)
+    over_prob = round(max(35.0, min(85.0, over_prob)), 1)
+    return f"O {safe_line:.1f} ({over_prob:.0f}%)"
 
 
 def _team_recent(conn, team_id: int, before_date: str, limit: int = 8):
@@ -350,6 +373,13 @@ def _seeded_prematch_metrics(conn, game_row, h8: dict, a8: dict, h2h: dict):
     ft_conf = round(min(68.0, 50.0 + sample_n * 3.5), 1)
     h1_conf = round(max(45.0, ft_conf - 3.0), 1)
 
+    home_pot = compute_side_potential_ft_over(
+        ft_line, metrics["matrix_index"], p_1, p_2, is_home=True
+    )
+    away_pot = compute_side_potential_ft_over(
+        ft_line, metrics["matrix_index"], p_2, p_1, is_home=False
+    )
+
     return {
         "h1_home_proj": round(ft_h_proj * 0.48, 1),
         "h1_away_proj": round(ft_a_proj * 0.48, 1),
@@ -365,6 +395,8 @@ def _seeded_prematch_metrics(conn, game_row, h8: dict, a8: dict, h2h: dict):
         "ft_pick": f"Over {ft_line:.1f} (FT Seed)",
         "ft_conf": ft_conf,
         "overall_conf": round(0.4 * h1_conf + 0.6 * ft_conf, 1),
+        "home_potential_ft_over": home_pot,
+        "away_potential_ft_over": away_pot,
         "h2h_sample": h2h["n"],
         "home_last5_sample": min(5, h8["n"]),
         "away_last5_sample": min(5, a8["n"]),
@@ -373,9 +405,24 @@ def _seeded_prematch_metrics(conn, game_row, h8: dict, a8: dict, h2h: dict):
     }
 
 
+def _ensure_ledger_columns(conn):
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(prediction_ledger)").fetchall()}
+    if "home_potential_ft_over" not in cols:
+        conn.execute("ALTER TABLE prediction_ledger ADD COLUMN home_potential_ft_over TEXT")
+    if "away_potential_ft_over" not in cols:
+        conn.execute("ALTER TABLE prediction_ledger ADD COLUMN away_potential_ft_over TEXT")
+
+
 def _sync_ledger(conn, results: list):
+    _ensure_ledger_columns(conn)
     now_str = _now_iso()
     for r in results:
+        home_pot = r.get("home_potential_ft_over") or compute_side_potential_ft_over(
+            r.get("ft_line"), r.get("matrix_index"), r.get("prob_1"), r.get("prob_2"), is_home=True
+        )
+        away_pot = r.get("away_potential_ft_over") or compute_side_potential_ft_over(
+            r.get("ft_line"), r.get("matrix_index"), r.get("prob_2"), r.get("prob_1"), is_home=False
+        )
         existing = conn.execute(
             "SELECT game_id, ft_result FROM prediction_ledger WHERE game_id = ?",
             (r["game_id"],),
@@ -385,16 +432,18 @@ def _sync_ledger(conn, results: list):
                 """
                 INSERT INTO prediction_ledger (
                     game_id, game_date, league_name, country, home_team, away_team,
-                    h1_line, h1_pick, h1_conf, ft_line, ft_pick, ft_conf,
+                    h1_line, h1_pick, h1_conf, ft_line, ft_pick,
+                    home_potential_ft_over, away_potential_ft_over, ft_conf,
                     matrix_index, prob_1, prob_x, prob_2,
                     h1_result, ft_result, status_short, captured_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 'PENDING', ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 'PENDING', ?, ?)
                 """,
                 (
                     r["game_id"], r["game_date"], r["league_name"], r["country"],
                     r["home_team"], r["away_team"], r["h1_line"], r["h1_pick"], r["h1_conf"],
-                    r["ft_line"], r["ft_pick"], r["ft_conf"], r["matrix_index"],
-                    r["prob_1"], r["prob_x"], r["prob_2"], r["status_short"], now_str,
+                    r["ft_line"], r["ft_pick"], home_pot, away_pot, r["ft_conf"],
+                    r["matrix_index"], r["prob_1"], r["prob_x"], r["prob_2"],
+                    r["status_short"], now_str,
                 ),
             )
         elif existing["ft_result"] == "PENDING":
@@ -402,15 +451,16 @@ def _sync_ledger(conn, results: list):
                 """
                 UPDATE prediction_ledger
                 SET h1_line = ?, h1_pick = ?, h1_conf = ?,
-                    ft_line = ?, ft_pick = ?, ft_conf = ?,
-                    matrix_index = ?, prob_1 = ?, prob_x = ?, prob_2 = ?,
+                    ft_line = ?, ft_pick = ?,
+                    home_potential_ft_over = ?, away_potential_ft_over = ?,
+                    ft_conf = ?, matrix_index = ?, prob_1 = ?, prob_x = ?, prob_2 = ?,
                     status_short = ?
                 WHERE game_id = ?
                 """,
                 (
                     r["h1_line"], r["h1_pick"], r["h1_conf"],
-                    r["ft_line"], r["ft_pick"], r["ft_conf"],
-                    r["matrix_index"], r["prob_1"], r["prob_x"], r["prob_2"],
+                    r["ft_line"], r["ft_pick"], home_pot, away_pot,
+                    r["ft_conf"], r["matrix_index"], r["prob_1"], r["prob_x"], r["prob_2"],
                     r["status_short"], r["game_id"],
                 ),
             )
@@ -551,6 +601,12 @@ def compute_predictions() -> list:
             overall_conf = round(0.25 * h1_conf + 0.75 * ft_conf, 1)
 
         matrix_metrics = _compute_matrix_metrics(h8, a8, ft_h_proj, ft_a_proj, h2h)
+        home_pot = compute_side_potential_ft_over(
+            ft_line, matrix_metrics["matrix_index"], matrix_metrics["prob_1"], matrix_metrics["prob_2"], is_home=True
+        )
+        away_pot = compute_side_potential_ft_over(
+            ft_line, matrix_metrics["matrix_index"], matrix_metrics["prob_2"], matrix_metrics["prob_1"], is_home=False
+        )
 
         history_backed.append({
             "game_id": f["game_id"],
@@ -574,6 +630,8 @@ def compute_predictions() -> list:
             "ft_pick": ft_pick,
             "ft_conf": ft_conf,
             "overall_conf": overall_conf,
+            "home_potential_ft_over": home_pot,
+            "away_potential_ft_over": away_pot,
             "h2h_sample": h2h["n"],
             "home_last5_sample": h5["n"],
             "away_last5_sample": a5["n"],
@@ -678,6 +736,7 @@ def get_match_detail(game_id: int) -> dict | None:
         out_pa = pred["team_power_away"] if pred and pred["team_power_away"] is not None else fallback_metrics["team_power_away"]
         out_h1_pick = pred["h1_pick"] if pred else None
         out_h1_conf = pred["h1_conf"] if pred else None
+        out_ft_line = pred["ft_line"] if pred else fallback_metrics["total_line_default"]
         out_ft_pick = pred["ft_pick"] if pred else None
         out_ft_conf = pred["ft_conf"] if pred else None
         out_ov_conf = pred["overall_conf"] if pred else None
@@ -694,6 +753,7 @@ def get_match_detail(game_id: int) -> dict | None:
         out_pa = seeded["team_power_away"]
         out_h1_pick = seeded["h1_pick"]
         out_h1_conf = seeded["h1_conf"]
+        out_ft_line = seeded["ft_line"]
         out_ft_pick = seeded["ft_pick"]
         out_ft_conf = seeded["ft_conf"]
         out_ov_conf = seeded["overall_conf"]
@@ -705,6 +765,9 @@ def get_match_detail(game_id: int) -> dict | None:
         }
 
     conn.close()
+
+    home_pot = compute_side_potential_ft_over(out_ft_line, out_index, out_p1, out_p2, is_home=True)
+    away_pot = compute_side_potential_ft_over(out_ft_line, out_index, out_p2, out_p1, is_home=False)
 
     return {
         "game_id": game["game_id"],
@@ -732,9 +795,12 @@ def get_match_detail(game_id: int) -> dict | None:
         "team_power_away": out_pa,
         "h1_pick": out_h1_pick,
         "h1_conf": out_h1_conf,
+        "ft_line": out_ft_line,
         "ft_pick": out_ft_pick,
         "ft_conf": out_ft_conf,
         "overall_conf": out_ov_conf,
+        "home_potential_ft_over": home_pot,
+        "away_potential_ft_over": away_pot,
         "under_over": under_over,
         "home_form_dots": [r["won"] for r in h8["recent_8"][:5]],
         "away_form_dots": [r["won"] for r in a8["recent_8"][:5]],
