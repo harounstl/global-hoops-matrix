@@ -2,11 +2,12 @@
 Safe-side Halftime (H1) & Full-Time (+ OT) Overs prediction engine
 for global basketball (excluding USA, China, Brazil, Australia, Korea, and Japan).
 Computes INDEX, 1 / X / 2 probabilities, Calculated Form, Team Power,
-and last-8 match history for the match-detail view, including pre-match
-baseline calculations when prior FT history is not yet available.
+and last-8 match history for the match-detail view, using league-aware
+seeded pre-match calculations when fewer than 4 FT records exist.
 Never treats missing/None quarter values as 0 points.
 """
 from datetime import datetime, timezone
+import hashlib
 import math
 from db import get_conn, init_db
 
@@ -14,6 +15,7 @@ HOME_ADV_FT = 2.6
 HOME_ADV_H1 = 1.4
 PREMATCH_BASE_PTS = 80.0
 PREMATCH_BASE_STD = 11.5
+MIN_HISTORY_MATCHES = 4
 
 
 def _now_iso() -> str:
@@ -149,6 +151,36 @@ def _h2h_last5(conn, home_id: int, away_id: int, before_date: str):
     }
 
 
+def _league_avg_totals(conn, league_id, league_name: str, before_date: str):
+    rows = conn.execute(
+        """
+        SELECT home_total, away_total
+        FROM games
+        WHERE status_short = 'FT'
+          AND game_date < ?
+          AND (league_id = ? OR league_name = ?)
+          AND home_total IS NOT NULL
+          AND away_total IS NOT NULL
+        ORDER BY game_date DESC
+        LIMIT 80
+        """,
+        (before_date, league_id, league_name),
+    ).fetchall()
+    if not rows:
+        return PREMATCH_BASE_PTS, PREMATCH_BASE_PTS, 0
+    return (
+        round(_mean([r["home_total"] for r in rows]), 1),
+        round(_mean([r["away_total"] for r in rows]), 1),
+        len(rows),
+    )
+
+
+def _team_prior_offset(team_name: str, scale: float = 2.5) -> float:
+    digest = hashlib.md5((team_name or "").strip().lower().encode("utf-8")).digest()
+    norm = (digest[0] / 255.0) * 2.0 - 1.0
+    return round(norm * scale, 2)
+
+
 def _over_confidence(projected_total: float, line: float, std_val: float, sample_n: int, scale: float) -> float:
     cushion_edge = max(0.0, projected_total - line)
     base = 52.0 + (cushion_edge / max(std_val, 2.0)) * scale
@@ -237,38 +269,78 @@ def _compute_matrix_metrics(h_data: dict, a_data: dict, ft_h_proj: float, ft_a_p
     }
 
 
-def _prematch_fallback_metrics():
-    ft_h_proj = round(PREMATCH_BASE_PTS + HOME_ADV_FT * 0.5, 1)
-    ft_a_proj = round(PREMATCH_BASE_PTS - HOME_ADV_FT * 0.5, 1)
+def _seeded_prematch_metrics(conn, game_row, h8: dict, a8: dict, h2h: dict):
+    league_h, league_a, league_n = _league_avg_totals(
+        conn,
+        game_row["league_id"],
+        game_row["league_name"],
+        game_row["game_date"],
+    )
+    h_off = _team_prior_offset(game_row["home_team_name"], scale=2.5)
+    a_off = _team_prior_offset(game_row["away_team_name"], scale=2.5)
+
+    h_blend = min(1.0, h8["n"] / float(MIN_HISTORY_MATCHES))
+    a_blend = min(1.0, a8["n"] / float(MIN_HISTORY_MATCHES))
+
+    h_seed_base = league_h + h_off + HOME_ADV_FT * 0.35
+    a_seed_base = league_a + a_off - HOME_ADV_FT * 0.35
+
+    if h8["n"] > 0 and a8["n"] > 0:
+        ft_h_proj = (1.0 - h_blend) * h_seed_base + h_blend * (
+            (_mean(h8["ft_for"][:5]) + _mean(a8["ft_ag"][:5])) / 2.0 + HOME_ADV_FT * 0.6
+        )
+        ft_a_proj = (1.0 - a_blend) * a_seed_base + a_blend * (
+            (_mean(a8["ft_for"][:5]) + _mean(h8["ft_ag"][:5])) / 2.0
+        )
+    else:
+        ft_h_proj = h_seed_base
+        ft_a_proj = a_seed_base
+
+    if h2h["n"] > 0 and h2h["ft_h"] and h2h["ft_a"]:
+        ft_h_proj = 0.75 * ft_h_proj + 0.25 * _mean(h2h["ft_h"])
+        ft_a_proj = 0.75 * ft_a_proj + 0.25 * _mean(h2h["ft_a"])
+
+    ft_h_proj = round(max(62.0, min(105.0, ft_h_proj)), 1)
+    ft_a_proj = round(max(62.0, min(105.0, ft_a_proj)), 1)
+
+    h_margins = h8["margins"][:5] if h8["margins"] else [h_off * 1.4]
+    a_margins = a8["margins"][:5] if a8["margins"] else [a_off * 1.4]
+
     metrics = _compute_matrix_metrics(
-        {"margins": []},
-        {"margins": []},
+        {"margins": h_margins},
+        {"margins": a_margins},
         ft_h_proj,
         ft_a_proj,
-        {"n": 0, "ft_h": [], "ft_a": []},
+        h2h,
     )
     ft_total = ft_h_proj + ft_a_proj
     ft_line = _over_line(ft_total, cushion=2.5)
     h1_total = round(ft_total * 0.48, 1)
     h1_line = _over_line(h1_total, cushion=2.0)
+
+    sample_n = min(h8["n"], a8["n"])
+    ft_conf = round(min(68.0, 50.0 + sample_n * 3.5), 1)
+    h1_conf = round(max(45.0, ft_conf - 3.0), 1)
+
     return {
         "h1_home_proj": round(ft_h_proj * 0.48, 1),
         "h1_away_proj": round(ft_a_proj * 0.48, 1),
         "h1_total_proj": h1_total,
         "h1_line": h1_line,
-        "h1_pick": f"Over {h1_line:.1f} (1H Pre-Match)",
-        "h1_conf": 50.0,
+        "h1_pick": f"Over {h1_line:.1f} (1H Seed)",
+        "h1_conf": h1_conf,
         "h1_available": 0,
         "ft_home_proj": ft_h_proj,
         "ft_away_proj": ft_a_proj,
         "ft_total_proj": ft_total,
         "ft_line": ft_line,
-        "ft_pick": f"Over {ft_line:.1f} (FT Pre-Match)",
-        "ft_conf": 52.0,
-        "overall_conf": 51.0,
-        "h2h_sample": 0,
-        "home_last5_sample": 0,
-        "away_last5_sample": 0,
+        "ft_pick": f"Over {ft_line:.1f} (FT Seed)",
+        "ft_conf": ft_conf,
+        "overall_conf": round(0.4 * h1_conf + 0.6 * ft_conf, 1),
+        "h2h_sample": h2h["n"],
+        "home_last5_sample": min(5, h8["n"]),
+        "away_last5_sample": min(5, a8["n"]),
+        "league_history_sample": league_n,
         **metrics,
     }
 
@@ -376,7 +448,7 @@ def compute_predictions() -> list:
     ).fetchall()
 
     history_backed = []
-    prematch_rows = []
+    seeded_rows = []
 
     for f in fixtures:
         hid, aid = f["home_team_id"], f["away_team_id"]
@@ -398,13 +470,14 @@ def compute_predictions() -> list:
         }
         h2h = _h2h_last5(conn, hid, aid, f["game_date"])
 
+        has_full_history = h8["n"] >= MIN_HISTORY_MATCHES and a8["n"] >= MIN_HISTORY_MATCHES
         w_h2h = 0.40 if h2h["n"] >= 3 else (0.25 if h2h["n"] >= 1 else 0.0)
         ft_h_proj = _project_side_ft(h5["ft_for"], a5["ft_ag"], h2h["ft_h"], True, w_h2h)
         ft_a_proj = _project_side_ft(a5["ft_for"], h5["ft_ag"], h2h["ft_a"], False, w_h2h)
 
-        if ft_h_proj is None or ft_a_proj is None:
-            prematch_metrics = _prematch_fallback_metrics()
-            prematch_rows.append({
+        if not has_full_history or ft_h_proj is None or ft_a_proj is None:
+            seeded_metrics = _seeded_prematch_metrics(conn, f, h8, a8, h2h)
+            seeded_rows.append({
                 "game_id": f["game_id"],
                 "league_name": f["league_name"],
                 "country": f["country"],
@@ -413,7 +486,7 @@ def compute_predictions() -> list:
                 "game_date": f["game_date"],
                 "status_short": f["status_short"],
                 "rank_tier": "PREMATCH",
-                **prematch_metrics,
+                **seeded_metrics,
             })
             continue
 
@@ -488,7 +561,7 @@ def compute_predictions() -> list:
         else:
             r["rank_tier"] = "OVERALL"
 
-    results = history_backed + prematch_rows
+    results = history_backed + seeded_rows
 
     conn.execute("DELETE FROM predictions")
     conn.executemany(
@@ -532,18 +605,18 @@ def get_match_detail(game_id: int) -> dict | None:
     h8 = _team_recent(conn, game["home_team_id"], game["game_date"], limit=8)
     a8 = _team_recent(conn, game["away_team_id"], game["game_date"], limit=8)
     h2h = _h2h_last5(conn, game["home_team_id"], game["away_team_id"], game["game_date"])
-    conn.close()
 
+    has_full_history = h8["n"] >= MIN_HISTORY_MATCHES and a8["n"] >= MIN_HISTORY_MATCHES
+    history_sample_min = min(h8["n"], a8["n"])
     w_h2h = 0.40 if h2h["n"] >= 3 else (0.25 if h2h["n"] >= 1 else 0.0)
-    ft_h_proj = pred["ft_home_proj"] if pred and pred["rank_tier"] != "PREMATCH" else _project_side_ft(
-        h8["ft_for"][:5], a8["ft_ag"][:5], h2h["ft_h"], True, w_h2h
-    )
-    ft_a_proj = pred["ft_away_proj"] if pred and pred["rank_tier"] != "PREMATCH" else _project_side_ft(
-        a8["ft_for"][:5], h8["ft_ag"][:5], h2h["ft_a"], False, w_h2h
-    )
 
-    has_history = ft_h_proj is not None and ft_a_proj is not None
-    if has_history:
+    if has_full_history:
+        ft_h_proj = pred["ft_home_proj"] if pred and pred["rank_tier"] != "PREMATCH" else _project_side_ft(
+            h8["ft_for"][:5], a8["ft_ag"][:5], h2h["ft_h"], True, w_h2h
+        )
+        ft_a_proj = pred["ft_away_proj"] if pred and pred["rank_tier"] != "PREMATCH" else _project_side_ft(
+            a8["ft_for"][:5], h8["ft_ag"][:5], h2h["ft_a"], False, w_h2h
+        )
         fallback_metrics = _compute_matrix_metrics(h8, a8, ft_h_proj, ft_a_proj, h2h)
         h_std = max(7.5, _std(h8["ft_for"] or h2h["ft_h"]))
         a_std = max(7.5, _std(a8["ft_for"] or h2h["ft_a"]))
@@ -580,26 +653,30 @@ def get_match_detail(game_id: int) -> dict | None:
         out_ft_pick = pred["ft_pick"] if pred else None
         out_ft_conf = pred["ft_conf"] if pred else None
         out_ov_conf = pred["overall_conf"] if pred else None
+        league_n = 0
     else:
-        base = _prematch_fallback_metrics()
-        out_index = base["matrix_index"]
-        out_p1 = base["prob_1"]
-        out_px = base["prob_x"]
-        out_p2 = base["prob_2"]
-        out_fh = base["calc_form_home"]
-        out_fa = base["calc_form_away"]
-        out_ph = base["team_power_home"]
-        out_pa = base["team_power_away"]
-        out_h1_pick = base["h1_pick"]
-        out_h1_conf = base["h1_conf"]
-        out_ft_pick = base["ft_pick"]
-        out_ft_conf = base["ft_conf"]
-        out_ov_conf = base["overall_conf"]
+        seeded = _seeded_prematch_metrics(conn, game, h8, a8, h2h)
+        out_index = seeded["matrix_index"]
+        out_p1 = seeded["prob_1"]
+        out_px = seeded["prob_x"]
+        out_p2 = seeded["prob_2"]
+        out_fh = seeded["calc_form_home"]
+        out_fa = seeded["calc_form_away"]
+        out_ph = seeded["team_power_home"]
+        out_pa = seeded["team_power_away"]
+        out_h1_pick = seeded["h1_pick"]
+        out_h1_conf = seeded["h1_conf"]
+        out_ft_pick = seeded["ft_pick"]
+        out_ft_conf = seeded["ft_conf"]
+        out_ov_conf = seeded["overall_conf"]
+        league_n = seeded["league_history_sample"]
         under_over = {
-            "total": {"line": base["total_line_default"], "mean": base["ft_total_proj"], "std": PREMATCH_BASE_STD},
-            "home": {"label": game["home_team_name"], "line": base["home_line_default"], "mean": base["ft_home_proj"], "std": PREMATCH_BASE_STD},
-            "away": {"label": game["away_team_name"], "line": base["away_line_default"], "mean": base["ft_away_proj"], "std": PREMATCH_BASE_STD},
+            "total": {"line": seeded["total_line_default"], "mean": seeded["ft_total_proj"], "std": PREMATCH_BASE_STD},
+            "home": {"label": game["home_team_name"], "line": seeded["home_line_default"], "mean": seeded["ft_home_proj"], "std": PREMATCH_BASE_STD},
+            "away": {"label": game["away_team_name"], "line": seeded["away_line_default"], "mean": seeded["ft_away_proj"], "std": PREMATCH_BASE_STD},
         }
+
+    conn.close()
 
     return {
         "game_id": game["game_id"],
@@ -614,7 +691,9 @@ def get_match_detail(game_id: int) -> dict | None:
         "away_team": game["away_team_name"],
         "home_total": game["home_total"],
         "away_total": game["away_total"],
-        "has_history": has_history,
+        "has_history": has_full_history,
+        "history_sample_min": history_sample_min,
+        "league_history_sample": league_n,
         "matrix_index": out_index,
         "prob_1": out_p1,
         "prob_x": out_px,
