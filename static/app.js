@@ -483,6 +483,11 @@ async function openMatchDetail(gameId) {
     if (!res.ok) throw new Error("Match detail not found");
     const d = await res.json();
 
+    const sampleMin = d.history_sample_min ?? 0;
+    const modeLabel = d.has_history
+      ? "Live Model (4+ FT)"
+      : `Seeded (${sampleMin}/4 FT${d.league_history_sample ? ` • Lg ${d.league_history_sample}` : ""})`;
+
     const dtFormatted = formatEatDateTime(d.game_date);
     activeDrawerSnapshot = {
       game_id: d.game_id,
@@ -490,12 +495,13 @@ async function openMatchDetail(gameId) {
       away_team: d.away_team,
       kickoff: formatEatTime(d.game_date),
       note: `IDX ${formatIndex(d.matrix_index)} | ${d.ft_pick || "Tracked"}`,
-      latestSnapshot: `IDX ${formatIndex(d.matrix_index)} • ${d.ft_pick || ""} (${d.ft_conf ?? 0}%)`,
+      latestSnapshot: `IDX ${formatIndex(d.matrix_index)} • ${d.ft_pick || ""} (${d.ft_conf ?? 0}%) • ${modeLabel}`,
       matrix_index: d.matrix_index,
       prob_1: d.prob_1,
       prob_x: d.prob_x,
       prob_2: d.prob_2,
       ft_conf: d.ft_conf,
+      history_sample_min: sampleMin,
     };
 
     document.getElementById("drawer-league").textContent = `${d.country || ""} - ${d.league_name || ""}`;
@@ -511,15 +517,15 @@ async function openMatchDetail(gameId) {
     document.getElementById("drawer-score").textContent = hasScore ? `${d.home_total} : ${d.away_total}` : "- : -";
     document.getElementById("drawer-status").textContent = d.has_history
       ? (d.status_long || d.status_short || "Scheduled")
-      : `Pre-match baseline • ${d.status_short || "NS"}`;
+      : `${modeLabel} • ${d.status_short || "NS"}`;
 
     const tipPill = document.getElementById("drawer-tip-pill");
     const idxLabel = `IDX ${formatIndex(d.matrix_index)}`;
     const winPctLabel = `1:${formatPct(d.prob_1)} X:${formatPct(d.prob_x)} 2:${formatPct(d.prob_2)}`;
     if (d.ft_pick && d.ft_conf !== null && d.ft_conf !== undefined) {
-      tipPill.textContent = `${idxLabel} • ${winPctLabel} • ${d.ft_pick} (${d.ft_conf}%)`;
+      tipPill.textContent = `${idxLabel} • ${winPctLabel} • ${d.ft_pick} (${d.ft_conf}%) • ${modeLabel}`;
     } else {
-      tipPill.textContent = `${idxLabel} • ${winPctLabel}`;
+      tipPill.textContent = `${idxLabel} • ${winPctLabel} • ${modeLabel}`;
     }
 
     document.getElementById("drawer-index").textContent = formatIndex(d.matrix_index);
