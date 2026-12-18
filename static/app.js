@@ -1,8 +1,53 @@
-let currentTier = "top5";
+const NOTIF_KEY = "ghm_temp_log_24h";
+const TTL_24H_MS = 24 * 60 * 60 * 1000;
+
+let currentTier = "TOP_5";
 let currentSort = "overall";
+let searchQuery = "";
 let cachedPredictions = [];
-let activeDetail = null;
+let activeDrawerGameId = null;
+let activeDrawerSnapshot = null;
 const followedMatches = new Set();
+
+const EAT_OFFSET_HOURS = 3;
+
+function formatEatTime(isoStr) {
+  if (!isoStr) return "";
+  const m = isoStr.match(/T(\d{2}:\d{2})/);
+  if (m) return `${m[1]} EAT`;
+  const d = new Date(isoStr);
+  if (isNaN(d.getTime())) return isoStr;
+  const utcMs = d.getTime() + d.getTimezoneOffset() * 60000;
+  const eatDate = new Date(utcMs + EAT_OFFSET_HOURS * 3600000);
+  const hh = String(eatDate.getHours()).padStart(2, "0");
+  const mm = String(eatDate.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm} EAT`;
+}
+
+function formatEatDateTime(isoStr) {
+  if (!isoStr) return "";
+  const d = new Date(isoStr);
+  if (isNaN(d.getTime())) return isoStr;
+  const utcMs = d.getTime() + d.getTimezoneOffset() * 60000;
+  const eatDate = new Date(utcMs + EAT_OFFSET_HOURS * 3600000);
+  const yyyy = eatDate.getFullYear();
+  const mm = String(eatDate.getMonth() + 1).padStart(2, "0");
+  const dd = String(eatDate.getDate()).padStart(2, "0");
+  const hh = String(eatDate.getHours()).padStart(2, "0");
+  const min = String(eatDate.getMinutes()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd} | ${hh}:${min} EAT`;
+}
+
+function formatIndex(val) {
+  if (val === null || val === undefined || Number.isNaN(Number(val))) return "-";
+  const num = Number(val);
+  return num > 0 ? `+${num.toFixed(2)}` : num.toFixed(2);
+}
+
+function formatPct(val) {
+  if (val === null || val === undefined || Number.isNaN(Number(val))) return "-";
+  return `${Number(val)}%`;
+}
 
 function initials(name = "") {
   return name
@@ -10,61 +55,176 @@ function initials(name = "") {
     .filter(Boolean)
     .slice(0, 2)
     .map(w => w[0].toUpperCase())
-    .join("") || "BB";
+    .join("") || "TM";
 }
 
-function formatIndex(val) {
-  if (val == null || Number.isNaN(Number(val))) return "—";
-  const num = Number(val);
-  return (num > 0 ? "+" : "") + num.toFixed(2);
+function loadNotifs() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(NOTIF_KEY) || "[]");
+    const now = Date.now();
+    const fresh = raw.filter(item => item && (now - item.savedAt) < TTL_24H_MS);
+    if (fresh.length !== raw.length) {
+      localStorage.setItem(NOTIF_KEY, JSON.stringify(fresh));
+    }
+    return fresh;
+  } catch {
+    return [];
+  }
 }
 
-function formatEatTime(isoStr = "") {
-  const hhmm = (isoStr || "").slice(11, 16);
-  return hhmm ? `${hhmm} EAT` : "18:00 EAT";
+function saveNotif(entry) {
+  if (!entry || entry.game_id == null) return;
+  const items = loadNotifs().filter(i => i.game_id !== entry.game_id);
+  const now = Date.now();
+  items.unshift({
+    ...entry,
+    latestSnapshot: entry.latestSnapshot || entry.note || "Tracked fixture",
+    savedAt: entry.savedAt || now,
+  });
+  localStorage.setItem(NOTIF_KEY, JSON.stringify(items.slice(0, 60)));
+  renderNotifs();
 }
 
-function formatEatDateTime(isoStr = "") {
-  if (!isoStr) return "";
-  const datePart = isoStr.slice(0, 10);
-  const timePart = isoStr.slice(11, 16);
-  return timePart ? `${datePart} | ${timePart} EAT` : datePart;
+function removeNotif(gameId) {
+  const items = loadNotifs().filter(i => i.game_id !== gameId);
+  localStorage.setItem(NOTIF_KEY, JSON.stringify(items));
+  renderNotifs();
 }
 
-function normCdf(x, mean, std) {
-  const z = (x - mean) / Math.max(std, 1e-6);
-  const sign = z < 0 ? -1 : 1;
-  const az = Math.abs(z) / Math.SQRT2;
-  const t = 1 / (1 + 0.3275911 * az);
-  const erf = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-az * az);
-  return 0.5 * (1 + sign * erf);
+function renderNotifs() {
+  const items = loadNotifs();
+  const countEl = document.getElementById("notif-count");
+  const listEl = document.getElementById("notif-list");
+  if (countEl) countEl.textContent = items.length;
+  if (!listEl) return;
+
+  if (!items.length) {
+    listEl.innerHTML = `<p class="q-line">No captured fixtures in the last 24 hours. Entries auto-expire after 24h.</p>`;
+    return;
+  }
+
+  listEl.innerHTML = items.map(i => {
+    const hrsLeft = Math.max(0.1, ((TTL_24H_MS - (Date.now() - i.savedAt)) / 3600000)).toFixed(1);
+    const snapText = i.latestSnapshot || i.note || "Tracked";
+    return `
+      <div class="last8-row" style="justify-content: space-between; cursor: pointer;" onclick="openMatchDetail(${i.game_id})">
+        <div>
+          <strong>${i.home_team}</strong> vs <strong>${i.away_team}</strong>
+          <small class="q-line">(${i.kickoff || ""})</small>
+          <div class="q-line">${snapText}</div>
+        </div>
+        <span>
+          <small class="q-line" style="margin-right:8px;">${hrsLeft}h left</small>
+          <button type="button" class="follow-btn" onclick="event.stopPropagation(); removeNotif(${i.game_id})">&times;</button>
+        </span>
+      </div>
+    `;
+  }).join("");
+}
+
+function captureSeenPredictions(items = []) {
+  if (!Array.isArray(items) || !items.length) return;
+  const current = loadNotifs();
+  const byId = new Map(current.map(item => [item.game_id, item]));
+  const now = Date.now();
+
+  for (const p of items) {
+    if (!p || p.game_id == null) continue;
+    const existing = byId.get(p.game_id);
+    const snapshotNote = `IDX ${formatIndex(p.matrix_index)} | 1H O ${Number(p.h1_line ?? 0).toFixed(1)} (${p.h1_conf ?? 0}%) | FT O ${Number(p.ft_line ?? 0).toFixed(1)} (${p.ft_conf ?? 0}%)`;
+
+    byId.set(p.game_id, {
+      game_id: p.game_id,
+      home_team: p.home_team,
+      away_team: p.away_team,
+      kickoff: formatEatTime(p.game_date),
+      note: existing ? existing.note : snapshotNote,
+      latestSnapshot: snapshotNote,
+      status_short: p.status_short || "NS",
+      savedAt: existing ? existing.savedAt : now,
+      autoCaptured: true,
+    });
+  }
+
+  const merged = Array.from(byId.values())
+    .filter(item => (now - item.savedAt) < TTL_24H_MS)
+    .sort((a, b) => b.savedAt - a.savedAt)
+    .slice(0, 60);
+
+  localStorage.setItem(NOTIF_KEY, JSON.stringify(merged));
+  const countEl = document.getElementById("notif-count");
+  if (countEl) countEl.textContent = merged.length;
+}
+
+function captureSeenLive(games = []) {
+  if (!Array.isArray(games) || !games.length) return;
+  const current = loadNotifs();
+  const byId = new Map(current.map(item => [item.game_id, item]));
+  const now = Date.now();
+
+  for (const g of games) {
+    if (!g || g.game_id == null) continue;
+    const existing = byId.get(g.game_id);
+    const scoreStr = (g.home_total !== null && g.away_total !== null)
+      ? `${g.home_total} : ${g.away_total} (${g.status_short || ""})`
+      : `${g.status_short || "NS"} • ${formatEatTime(g.game_date)}`;
+    const liveNote = existing?.latestSnapshot
+      ? `${existing.latestSnapshot} • Live: ${scoreStr}`
+      : `Fixture captured • ${scoreStr}`;
+
+    byId.set(g.game_id, {
+      game_id: g.game_id,
+      home_team: g.home_team_name,
+      away_team: g.away_team_name,
+      kickoff: formatEatTime(g.game_date),
+      note: existing ? existing.note : liveNote,
+      latestSnapshot: liveNote,
+      status_short: g.status_short || "NS",
+      savedAt: existing ? existing.savedAt : now,
+      autoCaptured: true,
+    });
+  }
+
+  const merged = Array.from(byId.values())
+    .filter(item => (now - item.savedAt) < TTL_24H_MS)
+    .sort((a, b) => b.savedAt - a.savedAt)
+    .slice(0, 60);
+
+  localStorage.setItem(NOTIF_KEY, JSON.stringify(merged));
+  const countEl = document.getElementById("notif-count");
+  if (countEl) countEl.textContent = merged.length;
 }
 
 async function fetchLive() {
   try {
     const res = await fetch("/api/live");
     const games = await res.json();
+    captureSeenLive(games);
     const grid = document.getElementById("live-grid");
     if (!games.length) {
-      grid.innerHTML = `<div class="live-card"><p class="q-line">No live or upcoming fixtures right now.</p></div>`;
+      grid.innerHTML = `<div class="live-card"><div class="live-meta"><span>No active or upcoming fixtures</span></div></div>`;
       return;
     }
     grid.innerHTML = games.slice(0, 6).map(g => {
-      const isLive = g.status_short !== "NS";
-      const hTotal = g.home_total ?? "-";
-      const aTotal = g.away_total ?? "-";
-      const qStr = isLive
-        ? `Q1: ${g.home_q1 ?? "-"}-${g.away_q1 ?? "-"} | Q2: ${g.home_q2 ?? "-"}-${g.away_q2 ?? "-"}`
-        : `Tip-off: ${formatEatTime(g.game_date)}`;
+      const isLive = ["Q1", "Q2", "HT", "Q3", "Q4", "OT"].includes(g.status_short);
+      const hScore = g.home_total !== null && g.home_total !== undefined ? g.home_total : "-";
+      const aScore = g.away_total !== null && g.away_total !== undefined ? g.away_total : "-";
+      const qLine = `Q1: ${g.home_q1 ?? "-"}-${g.away_q1 ?? "-"} | Q2: ${g.home_q2 ?? "-"}-${g.away_q2 ?? "-"}`;
       return `
-        <div class="live-card" onclick="openMatchDetail(${g.game_id})">
+        <div class="live-card ${isLive ? "is-live" : ""}" onclick="openMatchDetail(${g.game_id})" style="cursor:pointer;">
           <div class="live-meta">
-            <span>${g.country || ""} &bull; ${g.league_name}</span>
-            <span class="${isLive ? "status-live" : ""}">${g.status_short}</span>
+            <span>${g.country || ""} &bull; ${g.league_name || ""}</span>
+            <span class="status-tag ${isLive ? "live" : ""}">${g.status_short || "NS"}</span>
           </div>
-          <div class="score-row"><span>${g.home_team_name}</span><span>${hTotal}</span></div>
-          <div class="score-row"><span>${g.away_team_name}</span><span>${aTotal}</span></div>
-          <div class="q-line">${qStr}</div>
+          <div class="team-row">
+            <span>${g.home_team_name}</span>
+            <span class="score">${hScore}</span>
+          </div>
+          <div class="team-row">
+            <span>${g.away_team_name}</span>
+            <span class="score">${aScore}</span>
+          </div>
+          <div class="q-line">${isLive ? qLine : `Tip-off: ${formatEatTime(g.game_date)}`}</div>
         </div>
       `;
     }).join("");
@@ -77,6 +237,7 @@ async function fetchPredictions(tier = currentTier, sort = currentSort) {
   try {
     const res = await fetch(`/api/predictions?tier=${tier}&sort=${sort}`);
     cachedPredictions = await res.json();
+    captureSeenPredictions(cachedPredictions);
     renderPredictions();
   } catch (err) {
     console.error("Predictions fetch error:", err);
@@ -84,371 +245,367 @@ async function fetchPredictions(tier = currentTier, sort = currentSort) {
 }
 
 function renderPredictions() {
-  const q = document.getElementById("search-input").value.trim().toLowerCase();
-  const container = document.getElementById("predictions-container");
-  const filtered = cachedPredictions.filter(p => {
-    if (!q) return true;
-    return (
-      (p.home_team || "").toLowerCase().includes(q) ||
-      (p.away_team || "").toLowerCase().includes(q) ||
-      (p.league_name || "").toLowerCase().includes(q) ||
-      (p.country || "").toLowerCase().includes(q)
-    );
-  });
+  const list = document.getElementById("predictions-list");
+  let items = [...cachedPredictions];
 
-  if (!filtered.length) {
-    container.innerHTML = `<div class="league-group"><div class="matrix-match-row"><div class="matrix-upper"><p class="q-line">No matching predictions found.</p></div></div></div>`;
+  if (searchQuery.trim()) {
+    const q = searchQuery.trim().toLowerCase();
+    items = items.filter(
+      p =>
+        (p.home_team || "").toLowerCase().includes(q) ||
+        (p.away_team || "").toLowerCase().includes(q) ||
+        (p.league_name || "").toLowerCase().includes(q) ||
+        (p.country || "").toLowerCase().includes(q)
+    );
+  }
+
+  if (currentSort === "h1") {
+    items.sort((a, b) => (b.h1_conf || 0) - (a.h1_conf || 0));
+  } else if (currentSort === "ft") {
+    items.sort((a, b) => (b.ft_conf || 0) - (a.ft_conf || 0));
+  } else {
+    items.sort((a, b) => (b.overall_conf || 0) - (a.overall_conf || 0));
+  }
+
+  if (currentTier === "TOP_5") {
+    items = items.slice(0, 5);
+  } else if (currentTier === "TOP_10") {
+    items = items.slice(0, 10);
+  }
+
+  if (!items.length) {
+    list.innerHTML = `<div class="pred-card"><p class="q-line">No matching predictions found.</p></div>`;
     return;
   }
 
-  const groups = new Map();
-  for (const p of filtered) {
-    const key = `${(p.country || "GLOBAL").toUpperCase()}: ${(p.league_name || "LEAGUE").toUpperCase()}`;
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(p);
-  }
+  list.innerHTML = items.map(p => {
+    const isFollowed = followedMatches.has(p.game_id);
+    const idxText = formatIndex(p.matrix_index);
+    const p1Text = formatPct(p.prob_1);
+    const pxText = formatPct(p.prob_x);
+    const p2Text = formatPct(p.prob_2);
+    return `
+      <div class="pred-card" onclick="openMatchDetail(${p.game_id})">
+        <div class="pred-league" style="grid-column: 1 / -1; display:flex; justify-content:space-between; align-items:center;">
+          <span>${p.country || ""} &bull; ${p.league_name || ""}</span>
+          <button
+            type="button"
+            class="follow-btn ${isFollowed ? "active" : ""}"
+            onclick="event.stopPropagation(); toggleFollow(${p.game_id}, this)"
+          >${isFollowed ? "&#9733; Following" : "&#9734; Follow"}</button>
+        </div>
 
-  let html = "";
-  for (const [leagueTitle, items] of groups.entries()) {
-    const rowsHtml = items.map(p => {
-      const idxNum = Number(p.matrix_index ?? 0);
-      const idxClass = idxNum >= 0 ? "index-pos" : "index-neg";
-      const winnerCode = idxNum >= 0 ? "1" : "2";
-      const circleClass = idxNum >= 0 ? "outcome-1" : "outcome-2";
-      const p1 = Number(p.prob_1 ?? 50);
-      const px = Number(p.prob_x ?? 3);
-      const p2 = Number(p.prob_2 ?? 47);
-      const kickoff = formatEatTime(p.game_date);
-      const h1Tag = p.h1_available ? "1H" : "1H Est.";
+        <div class="pred-time">${formatEatTime(p.game_date)}</div>
 
-      return `
-        <div class="matrix-match-row" onclick="openMatchDetail(${p.game_id})">
-          <div class="matrix-upper">
-            <div class="time-col">
-              <span>${kickoff}</span>
-              <span class="star-muted">&#9734;</span>
-            </div>
-            <div class="teams-stack">
-              <div class="team-line">
-                <span class="team-crest">${initials(p.home_team)}</span>
-                <span>${p.home_team}</span>
-              </div>
-              <div class="team-line">
-                <span class="team-crest">${initials(p.away_team)}</span>
-                <span>${p.away_team}</span>
-              </div>
-            </div>
-            <div class="outcome-circle ${circleClass}">${winnerCode}</div>
-            <div class="scores-stack">
-              <span class="score-proj">${Number(p.ft_home_proj).toFixed(0)}</span>
-              <span class="score-proj">${Number(p.ft_away_proj).toFixed(0)}</span>
-            </div>
-          </div>
-
-          <div class="matrix-strip">
-            <div class="matrix-picks-hint">
-              <span class="pick-chip">${h1Tag}: O ${Number(p.h1_line).toFixed(1)} (${p.h1_conf}%)</span>
-              <span class="pick-chip">FT: O ${Number(p.ft_line).toFixed(1)} (${p.ft_conf}%)</span>
-            </div>
-
-            <div class="matrix-index-group">
-              <span class="matrix-label">INDEX:</span>
-              <span class="matrix-index-val ${idxClass}">${formatIndex(idxNum)}</span>
-            </div>
-
-            <div class="matrix-probs-group">
-              <span class="prob-item"><span class="prob-key">1:</span><span class="prob-pct ${p1 >= p2 ? "lead-prob" : ""}">${p1}%</span></span>
-              <span class="prob-item"><span class="prob-key">X:</span><span class="prob-pct">${px}%</span></span>
-              <span class="prob-item"><span class="prob-key">2:</span><span class="prob-pct ${p2 > p1 ? "lead-prob" : ""}">${p2}%</span></span>
-            </div>
+        <div class="pred-teams">
+          <div class="pred-team-name">${p.home_team}</div>
+          <div class="pred-team-name">${p.away_team}</div>
+          <div class="picks-row">
+            <span class="pick-chip h1">${p.h1_pick} (${p.h1_conf}%)</span>
+            <span class="pick-chip ft">${p.ft_pick} (${p.ft_conf}%)</span>
           </div>
         </div>
-      `;
-    }).join("");
 
-    html += `
-      <div class="league-group">
-        <div class="league-bar">
-          <div class="league-bar-left">
-            <span class="league-badge-icon">&#9917;</span>
-            <span>${leagueTitle}</span>
-          </div>
-          <span class="star-muted">&#9734;</span>
+        <div class="conf-box">
+          <div class="conf-main">INDEX: ${idxText}</div>
+          <div class="conf-sub">1: ${p1Text} &bull; X: ${pxText} &bull; 2: ${p2Text}</div>
         </div>
-        ${rowsHtml}
       </div>
     `;
+  }).join("");
+}
+
+function toggleFollow(gameId, btnEl) {
+  if (followedMatches.has(gameId)) {
+    followedMatches.delete(gameId);
+  } else {
+    followedMatches.add(gameId);
   }
-
-  container.innerHTML = html;
-}
-
-function updateSliderRow(key, newLine) {
-  if (!activeDetail || !activeDetail.under_over || !activeDetail.under_over[key]) return;
-  const spec = activeDetail.under_over[key];
-  const minVal = Math.max(20, Math.floor(spec.mean - 35));
-  const maxVal = Math.ceil(spec.mean + 35);
-  const clamped = Math.min(maxVal, Math.max(minVal, Number((Math.round(newLine * 2) / 2).toFixed(1))));
-  spec.line = clamped;
-
-  const underPct = Math.round(normCdf(clamped, spec.mean, spec.std) * 100);
-  const overPct = Math.max(0, 100 - underPct);
-
-  const slider = document.getElementById(`uo-slider-${key}`);
-  const lineEl = document.getElementById(`uo-line-${key}`);
-  const underEl = document.getElementById(`uo-under-${key}`);
-  const overEl = document.getElementById(`uo-over-${key}`);
-
-  if (slider) slider.value = clamped;
-  if (lineEl) lineEl.textContent = clamped.toFixed(1);
-  if (underEl) underEl.textContent = `U ${underPct}%`;
-  if (overEl) overEl.textContent = `O ${overPct}%`;
-}
-
-function stepSlider(key, delta) {
-  if (!activeDetail || !activeDetail.under_over || !activeDetail.under_over[key]) return;
-  updateSliderRow(key, activeDetail.under_over[key].line + delta);
-}
-
-function renderLast8List(items = []) {
-  if (!items.length) {
-    return `<p class="q-line">No recent finished matches in history.</p>`;
+  if (btnEl) {
+    const active = followedMatches.has(gameId);
+    btnEl.classList.toggle("active", active);
+    btnEl.innerHTML = active ? "&#9733; Following" : "&#9734; Follow";
   }
-  return items.map(m => `
+  if (activeDrawerGameId === gameId) {
+    syncDrawerFollowButton(gameId);
+  }
+}
+
+function syncDrawerFollowButton(gameId) {
+  const btn = document.getElementById("drawer-follow-btn");
+  if (!btn) return;
+  const active = followedMatches.has(gameId);
+  btn.classList.toggle("active", active);
+  btn.innerHTML = active ? "&#9733; Following" : "&#9734; Follow match";
+}
+
+function renderLast8List(containerId, matches = []) {
+  const el = document.getElementById(containerId);
+  if (!el) return;
+  if (!matches || !matches.length) {
+    el.innerHTML = `<div class="q-line">No recent finished matches in history.</div>`;
+    return;
+  }
+  el.innerHTML = matches.map(m => `
     <div class="last8-row">
-      <span class="venue-tag">${m.venue}</span>
-      <span class="last8-date">${m.date_short}</span>
-      <span class="last8-opp">${m.opponent}</span>
-      <span class="last8-score ${m.won ? "score-win" : "score-loss"}">${m.score_str}</span>
+      <span class="last8-date">${m.date_short || ""}</span>
+      <span class="last8-opp" title="${m.opponent || ""}">${m.opponent || ""}</span>
+      <span class="last8-score ${m.won ? "win" : "loss"}">${m.score_str || ""}</span>
     </div>
   `).join("");
 }
 
-function renderFormDots(dots = []) {
-  if (!dots.length) return "";
-  return `<div class="form-dots">${dots.map(w => `<span class="dot ${w ? "dot-w" : "dot-l"}"></span>`).join("")}</div>`;
+function renderFormDots(containerId, dots = []) {
+  const el = document.getElementById(containerId);
+  if (!el) return;
+  el.innerHTML = (dots || []).map(won => `<span class="dot-badge ${won ? "w" : "l"}"></span>`).join("");
+}
+
+function calcOverProb(line, mean, std) {
+  if (mean === null || mean === undefined || !std || std <= 0) return 50;
+  const z = (line - mean) / std;
+  const t = 1 / (1 + 0.2316419 * Math.abs(z));
+  const d = 0.3989423 * Math.exp(-z * z / 2);
+  const p = d * t * (0.3193815 + t * (-0.3565638 + t * (1.781478 + t * (-1.821256 + t * 1.330274))));
+  const cdf = z >= 0 ? 1 - p : p;
+  return Math.max(1, Math.min(99, Math.round((1 - cdf) * 100)));
+}
+
+function renderUoSliders(uo) {
+  const container = document.getElementById("drawer-uo-sliders");
+  if (!container) return;
+  if (!uo || !uo.total) {
+    const snap = activeDrawerSnapshot;
+    container.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+        <p class="q-line" style="margin:0;">No prior match or H2H history yet. Follow or log this fixture in your 24h panel.</p>
+        <button type="button" class="btn-primary" onclick="logActiveDrawerTo24h()">Log to 24h panel</button>
+      </div>
+    `;
+    return;
+  }
+
+  const rows = [
+    { key: "total", title: "Total", data: uo.total },
+    { key: "home", title: uo.home.label, data: uo.home },
+    { key: "away", title: uo.away.label, data: uo.away },
+  ];
+
+  container.innerHTML = rows.map(r => {
+    const line = Number(r.data.line);
+    const mean = Number(r.data.mean);
+    const std = Number(r.data.std || 10);
+    const overPct = calcOverProb(line, mean, std);
+    const underPct = 100 - overPct;
+    const minVal = Math.max(0, Math.floor((line - 15) * 2) / 2);
+    const maxVal = Math.ceil((line + 15) * 2) / 2;
+
+    return `
+      <div class="uo-block" data-key="${r.key}" data-mean="${mean}" data-std="${std}">
+        <div class="uo-head">
+          <span class="uo-title">${r.title}</span>
+          <span class="uo-proj">Proj: ${mean.toFixed(1)}</span>
+        </div>
+        <div class="uo-controls">
+          <button type="button" class="step-btn" onclick="stepUoLine('${r.key}', -0.5)">&minus;</button>
+          <input
+            type="range"
+            class="uo-slider"
+            id="uo-slider-${r.key}"
+            min="${minVal}"
+            max="${maxVal}"
+            step="0.5"
+            value="${line}"
+            oninput="onUoSliderChange('${r.key}', this.value)"
+          />
+          <button type="button" class="step-btn" onclick="stepUoLine('${r.key}', 0.5)">+</button>
+          <span class="uo-line-val" id="uo-line-${r.key}">${line.toFixed(1)}</span>
+          <span class="uo-pill under" id="uo-under-${r.key}">U ${underPct}%</span>
+          <span class="uo-pill over" id="uo-over-${r.key}">O ${overPct}%</span>
+        </div>
+      </div>
+    `;
+  }).join("");
+}
+
+function onUoSliderChange(key, val) {
+  const block = document.querySelector(`.uo-block[data-key="${key}"]`);
+  if (!block) return;
+  const line = parseFloat(val);
+  const mean = parseFloat(block.dataset.mean);
+  const std = parseFloat(block.dataset.std);
+  const overPct = calcOverProb(line, mean, std);
+  const underPct = 100 - overPct;
+
+  document.getElementById(`uo-line-${key}`).textContent = line.toFixed(1);
+  document.getElementById(`uo-under-${key}`).textContent = `U ${underPct}%`;
+  document.getElementById(`uo-over-${key}`).textContent = `O ${overPct}%`;
+}
+
+function stepUoLine(key, delta) {
+  const slider = document.getElementById(`uo-slider-${key}`);
+  if (!slider) return;
+  const nextVal = Math.max(
+    parseFloat(slider.min),
+    Math.min(parseFloat(slider.max), parseFloat(slider.value) + delta)
+  );
+  slider.value = nextVal;
+  onUoSliderChange(key, nextVal);
+}
+
+function logActiveDrawerTo24h() {
+  if (!activeDrawerSnapshot) return;
+  saveNotif(activeDrawerSnapshot);
 }
 
 async function openMatchDetail(gameId) {
-  const backdrop = document.getElementById("match-detail-backdrop");
-  const body = document.getElementById("detail-body");
-  const leagueTag = document.getElementById("detail-league-label");
-  const followBtn = document.getElementById("follow-match-btn");
+  activeDrawerGameId = gameId;
+  syncDrawerFollowButton(gameId);
 
+  const backdrop = document.getElementById("detail-backdrop");
   backdrop.classList.remove("hidden");
-  backdrop.setAttribute("aria-hidden", "false");
-  body.innerHTML = `<div class="analytics-card"><p class="q-line">Loading match analytics...</p></div>`;
+  document.getElementById("drawer-tip-pill").textContent = "Loading matrix analytics...";
 
   try {
     const res = await fetch(`/api/match/${gameId}`);
-    if (!res.ok) throw new Error("Match not found");
+    if (!res.ok) throw new Error("Match detail not found");
     const d = await res.json();
-    activeDetail = d;
-
-    leagueTag.textContent = `${d.country ? d.country + " - " : ""}${d.league_name}`;
-    const isFollowed = followedMatches.has(d.game_id);
-    followBtn.classList.toggle("active", isFollowed);
-    followBtn.innerHTML = `${isFollowed ? "&#9733;" : "&#9734;"} ${isFollowed ? "Following" : "Follow match"}`;
 
     const dtFormatted = formatEatDateTime(d.game_date);
-    const hasHistory = d.has_history !== false && d.under_over != null;
-    const scoreDisplay = (d.home_total != null && d.away_total != null)
-      ? `${d.home_total} : ${d.away_total}`
-      : hasHistory
-        ? `${Number(d.under_over.home.line).toFixed(0)} : ${Number(d.under_over.away.line).toFixed(0)}`
-        : "— : —";
+    activeDrawerSnapshot = {
+      game_id: d.game_id,
+      home_team: d.home_team,
+      away_team: d.away_team,
+      kickoff: formatEatTime(d.game_date),
+      note: d.has_history
+        ? `IDX ${formatIndex(d.matrix_index)} | ${d.ft_pick || "Tracked"}`
+        : "No history — watched fixture",
+      latestSnapshot: d.has_history
+        ? `IDX ${formatIndex(d.matrix_index)} • ${d.ft_pick || ""} (${d.ft_conf ?? 0}%)`
+        : "No prior history • Tracked in 24h log",
+    };
 
-    const formHomeVal = d.calc_form_home != null ? Number(d.calc_form_home) : 0;
-    const formAwayVal = d.calc_form_away != null ? Number(d.calc_form_away) : 0;
-    const formMin = Math.min(-15, formHomeVal, formAwayVal);
-    const formMax = Math.max(15, formHomeVal, formAwayVal);
-    const formSpan = Math.max(1, formMax - formMin);
-    const formHomePct = Math.min(100, Math.max(5, ((formHomeVal - formMin) / formSpan) * 100));
+    document.getElementById("drawer-league").textContent = `${d.country || ""} - ${d.league_name || ""}`;
+    document.getElementById("drawer-meta").textContent = dtFormatted;
+    document.getElementById("drawer-home-badge").textContent = initials(d.home_team);
+    document.getElementById("drawer-away-badge").textContent = initials(d.away_team);
+    document.getElementById("drawer-home-name").textContent = d.home_team;
+    document.getElementById("drawer-away-name").textContent = d.away_team;
+    document.getElementById("drawer-last8-home-name").textContent = d.home_team;
+    document.getElementById("drawer-last8-away-name").textContent = d.away_team;
 
-    const pwrHomeVal = d.team_power_home != null ? Number(d.team_power_home) : 0;
-    const pwrAwayVal = d.team_power_away != null ? Number(d.team_power_away) : 0;
-    const pwrMin = Math.min(-25, pwrHomeVal, pwrAwayVal);
-    const pwrMax = Math.max(25, pwrHomeVal, pwrAwayVal);
-    const pwrSpan = Math.max(1, pwrMax - pwrMin);
-    const pwrHomePct = Math.min(100, Math.max(5, ((pwrHomeVal - pwrMin) / pwrSpan) * 100));
+    const hasScore = d.home_total !== null && d.home_total !== undefined && d.away_total !== null && d.away_total !== undefined;
+    document.getElementById("drawer-score").textContent = hasScore ? `${d.home_total} : ${d.away_total}` : "- : -";
+    document.getElementById("drawer-status").textContent = d.has_history
+      ? (d.status_long || d.status_short || "Scheduled")
+      : "No history";
 
-    const uoKeys = [
-      { key: "total", title: "Total", min: 90, max: 230 },
-      { key: "home", title: d.home_team, min: 45, max: 130 },
-      { key: "away", title: d.away_team, min: 45, max: 130 },
-    ];
+    const tipPill = document.getElementById("drawer-tip-pill");
+    if (d.has_history && d.ft_pick) {
+      tipPill.textContent = `Tip: ${d.ft_pick} (${d.ft_conf}%)`;
+    } else if (d.has_history && d.h1_pick) {
+      tipPill.textContent = `Tip: ${d.h1_pick} (${d.h1_conf}%)`;
+    } else {
+      tipPill.textContent = "No prior history — Follow or Log to 24h panel";
+    }
 
-    const slidersHtml = hasHistory
-      ? uoKeys.map(cfg => {
-          const spec = d.under_over[cfg.key];
-          const uPct = Math.round(normCdf(spec.line, spec.mean, spec.std) * 100);
-          const oPct = Math.max(0, 100 - uPct);
-          return `
-            <div class="uo-row">
-              <div class="uo-row-top">
-                <span>${cfg.title}</span>
-                <span class="q-line">Proj: ${spec.mean}</span>
-              </div>
-              <div class="uo-controls">
-                <button type="button" class="step-btn" onclick="stepSlider('${cfg.key}', -0.5)">-</button>
-                <input id="uo-slider-${cfg.key}" class="uo-slider" type="range" min="${cfg.min}" max="${cfg.max}" step="0.5" value="${spec.line}" oninput="updateSliderRow('${cfg.key}', this.value)" />
-                <button type="button" class="step-btn" onclick="stepSlider('${cfg.key}', 0.5)">+</button>
-                <span id="uo-line-${cfg.key}" class="uo-line-val">${Number(spec.line).toFixed(1)}</span>
-                <span id="uo-under-${cfg.key}" class="uo-badge uo-under">U ${uPct}%</span>
-                <span id="uo-over-${cfg.key}" class="uo-badge uo-over">O ${oPct}%</span>
-              </div>
-            </div>
-          `;
-        }).join("")
-      : `<p class="q-line">No prior match or H2H history available yet.</p>`;
+    document.getElementById("drawer-index").textContent = formatIndex(d.matrix_index);
+    document.getElementById("drawer-prob1").textContent = formatPct(d.prob_1);
+    document.getElementById("drawer-probx").textContent = formatPct(d.prob_x);
+    document.getElementById("drawer-prob2").textContent = formatPct(d.prob_2);
 
-    body.innerHTML = `
-      <div class="hero-card">
-        <div class="hero-dt">${dtFormatted}</div>
-        <div class="hero-teams-grid">
-          <div class="hero-team-box">
-            <div class="hero-logo">${initials(d.home_team)}</div>
-            <div class="hero-team-name">${d.home_team}</div>
-            ${renderFormDots(d.home_form_dots)}
-          </div>
-          <div>
-            <div class="hero-score">${scoreDisplay}</div>
-            <div class="hero-tip-pill">${d.ft_pick || (hasHistory ? "TIP" : "No history")}</div>
-          </div>
-          <div class="hero-team-box">
-            <div class="hero-logo">${initials(d.away_team)}</div>
-            <div class="hero-team-name">${d.away_team}</div>
-            ${renderFormDots(d.away_form_dots)}
-          </div>
-        </div>
-      </div>
+    const fh = d.calc_form_home;
+    const fa = d.calc_form_away;
+    document.getElementById("drawer-form-home").textContent = fh !== null && fh !== undefined ? Number(fh).toFixed(2) : "-";
+    document.getElementById("drawer-form-away").textContent = fa !== null && fa !== undefined ? Number(fa).toFixed(2) : "-";
+    const formDiff = (fh || 0) - (fa || 0);
+    const formPct = Math.max(8, Math.min(92, 50 + formDiff * 2.5));
+    document.getElementById("drawer-form-bar").style.width = `${formPct}%`;
 
-      <div class="analytics-card">
-        <div class="analytics-title">&#129504; Matrix Analytics (1H &amp; FT Overs)</div>
-        <div class="matrix-split-row">
-          <div class="index-tile">
-            <div class="index-tile-val">${hasHistory ? formatIndex(d.matrix_index) : "—"}</div>
-            <div class="index-tile-lbl">INDEX</div>
-          </div>
-          <div class="prob-tile">
-            <div class="prob-tile-key">1</div>
-            <div class="prob-tile-val">${hasHistory && d.prob_1 != null ? `${d.prob_1}%` : "—"}</div>
-          </div>
-          <div class="prob-tile">
-            <div class="prob-tile-key">X</div>
-            <div class="prob-tile-val">${hasHistory && d.prob_x != null ? `${d.prob_x}%` : "—"}</div>
-          </div>
-          <div class="prob-tile">
-            <div class="prob-tile-key">2</div>
-            <div class="prob-tile-val">${hasHistory && d.prob_2 != null ? `${d.prob_2}%` : "—"}</div>
-          </div>
-        </div>
+    const ph = d.team_power_home;
+    const pa = d.team_power_away;
+    document.getElementById("drawer-power-home").textContent = ph !== null && ph !== undefined ? Number(ph).toFixed(2) : "-";
+    document.getElementById("drawer-power-away").textContent = pa !== null && pa !== undefined ? Number(pa).toFixed(2) : "-";
+    const powerDiff = (ph || 0) - (pa || 0);
+    const powerPct = Math.max(8, Math.min(92, 50 + powerDiff * 1.5));
+    document.getElementById("drawer-power-bar").style.width = `${powerPct}%`;
 
-        <div class="metric-bar-block">
-          <div class="metric-bar-header">
-            <span>${hasHistory && d.calc_form_home != null ? Number(d.calc_form_home).toFixed(2) : "—"}</span>
-            <span>Calculated Form</span>
-            <span>${hasHistory && d.calc_form_away != null ? Number(d.calc_form_away).toFixed(2) : "—"}</span>
-          </div>
-          <div class="metric-bar-track">
-            <div class="metric-bar-fill" style="width:${hasHistory ? formHomePct : 0}%"></div>
-          </div>
-        </div>
-
-        <div class="metric-bar-block">
-          <div class="metric-bar-header">
-            <span>${hasHistory && d.team_power_home != null ? Number(d.team_power_home).toFixed(2) : "—"}</span>
-            <span>Team Power</span>
-            <span>${hasHistory && d.team_power_away != null ? Number(d.team_power_away).toFixed(2) : "—"}</span>
-          </div>
-          <div class="metric-bar-track">
-            <div class="metric-bar-fill" style="width:${hasHistory ? pwrHomePct : 0}%"></div>
-          </div>
-        </div>
-      </div>
-
-      <div class="analytics-card">
-        <div class="analytics-title">&#127936; Points Under/Over</div>
-        ${slidersHtml}
-      </div>
-
-      <div class="analytics-card">
-        <div class="analytics-title">&#128197; Last 8 Matches</div>
-        <div class="last8-team-title">${d.home_team}</div>
-        ${renderLast8List(d.home_last8)}
-        <div class="last8-team-title">${d.away_team}</div>
-        ${renderLast8List(d.away_last8)}
-      </div>
-    `;
+    renderUoSliders(d.under_over);
+    renderFormDots("drawer-home-dots", d.home_form_dots);
+    renderFormDots("drawer-away-dots", d.away_form_dots);
+    renderLast8List("drawer-home-last8", d.home_last8);
+    renderLast8List("drawer-away-last8", d.away_last8);
   } catch (err) {
-    body.innerHTML = `<div class="analytics-card"><p class="q-line">Could not load match detail: ${err.message}</p></div>`;
+    console.error("Match detail error:", err);
+    document.getElementById("drawer-tip-pill").textContent = "Unable to load match details";
   }
 }
 
 function closeMatchDetail() {
-  const backdrop = document.getElementById("match-detail-backdrop");
-  backdrop.classList.add("hidden");
-  backdrop.setAttribute("aria-hidden", "true");
-  activeDetail = null;
+  activeDrawerGameId = null;
+  document.getElementById("detail-backdrop").classList.add("hidden");
 }
 
-document.getElementById("close-detail-btn").addEventListener("click", closeMatchDetail);
-document.getElementById("match-detail-backdrop").addEventListener("click", e => {
-  if (e.target.id === "match-detail-backdrop") closeMatchDetail();
-});
-document.getElementById("follow-match-btn").addEventListener("click", () => {
-  if (!activeDetail) return;
-  const id = activeDetail.game_id;
-  if (followedMatches.has(id)) {
-    followedMatches.delete(id);
-  } else {
-    followedMatches.add(id);
-  }
-  const btn = document.getElementById("follow-match-btn");
-  const isFollowed = followedMatches.has(id);
-  btn.classList.toggle("active", isFollowed);
-  btn.innerHTML = `${isFollowed ? "&#9733;" : "&#9734;"} ${isFollowed ? "Following" : "Follow match"}`;
-});
-
-document.querySelectorAll(".tab").forEach(btn => {
+document.querySelectorAll(".tab-btn").forEach(btn => {
   btn.addEventListener("click", () => {
-    document.querySelectorAll(".tab").forEach(b => b.classList.remove("active"));
+    document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
     btn.classList.add("active");
     currentTier = btn.dataset.tier;
-    fetchPredictions(currentTier, currentSort);
+    renderPredictions();
   });
 });
 
-document.querySelectorAll(".sort-btn").forEach(btn => {
-  btn.addEventListener("click", () => {
-    document.querySelectorAll(".sort-btn").forEach(b => b.classList.remove("active"));
-    btn.classList.add("active");
-    currentSort = btn.dataset.sort;
-    fetchPredictions(currentTier, currentSort);
-  });
+document.getElementById("sort-select").addEventListener("change", e => {
+  currentSort = e.target.value;
+  renderPredictions();
 });
 
-document.getElementById("search-input").addEventListener("input", renderPredictions);
+document.getElementById("search-input").addEventListener("input", e => {
+  searchQuery = e.target.value;
+  renderPredictions();
+});
 
 document.getElementById("sync-btn").addEventListener("click", async () => {
   const btn = document.getElementById("sync-btn");
   const badge = document.getElementById("last-sync");
   btn.disabled = true;
-  btn.textContent = "Syncing...";
+  badge.textContent = "Syncing...";
   try {
     const res = await fetch("/api/sync", { method: "POST" });
     const data = await res.json();
-    badge.textContent = `Mode: ${data.sync.mode} (${data.predictions_count} games)`;
-    await fetchLive();
-    await fetchPredictions(currentTier, currentSort);
+    if (!res.ok) throw new Error(data.detail || "Sync failed");
+    const reqUsed = data.sync?.requests_used;
+    badge.textContent = reqUsed ? `Synced (${reqUsed} reqs)` : "Synced";
+    await Promise.all([fetchLive(), fetchPredictions()]);
   } catch (err) {
-    badge.textContent = "Sync failed";
+    badge.textContent = "Sync error";
+    console.error(err);
   } finally {
     btn.disabled = false;
-    btn.textContent = "Sync Live Data";
   }
 });
 
+document.getElementById("notif-toggle-btn").addEventListener("click", () => {
+  document.getElementById("notif-panel").classList.toggle("hidden");
+  renderNotifs();
+});
+
+document.getElementById("clear-notif-btn").addEventListener("click", () => {
+  localStorage.removeItem(NOTIF_KEY);
+  renderNotifs();
+});
+
+document.getElementById("drawer-close-btn").addEventListener("click", closeMatchDetail);
+document.getElementById("detail-backdrop").addEventListener("click", e => {
+  if (e.target.id === "detail-backdrop") closeMatchDetail();
+});
+document.getElementById("drawer-follow-btn").addEventListener("click", () => {
+  if (activeDrawerGameId !== null) toggleFollow(activeDrawerGameId);
+});
+document.getElementById("drawer-log24-btn").addEventListener("click", logActiveDrawerTo24h);
+
+renderNotifs();
 fetchLive();
-fetchPredictions(currentTier, currentSort);
+fetchPredictions();
 setInterval(fetchLive, 60000);
+setInterval(fetchPredictions, 120000);
