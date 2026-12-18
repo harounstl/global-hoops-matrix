@@ -4,7 +4,7 @@ import sqlite3
 from pathlib import Path
 
 DB_PATH = Path(__file__).resolve().parent / "hoops_matrix.db"
-DATABASE_URL = os.getenv("https://gmrepginoqkynnwpqcnb.supabase.co", "").strip()
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 
 
 def _adapt_sql(sql: str, is_postgres: bool) -> str:
@@ -188,3 +188,78 @@ def init_db():
 
     conn.commit()
     conn.close()
+
+
+def upsert_game(game: dict, conn=None):
+    own_conn = conn is None
+    if own_conn:
+        conn = get_conn()
+
+    conn.execute(
+        """
+        INSERT INTO games (
+            game_id, league_id, league_name, country, season, game_date,
+            status_short, status_long, home_team_id, home_team_name,
+            away_team_id, away_team_name,
+            home_q1, home_q2, home_q3, home_q4, home_ot, home_total,
+            away_q1, away_q2, away_q3, away_q4, away_ot, away_total,
+            updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(game_id) DO UPDATE SET
+            league_id = excluded.league_id,
+            league_name = excluded.league_name,
+            country = excluded.country,
+            season = excluded.season,
+            game_date = excluded.game_date,
+            status_short = excluded.status_short,
+            status_long = excluded.status_long,
+            home_team_id = excluded.home_team_id,
+            home_team_name = excluded.home_team_name,
+            away_team_id = excluded.away_team_id,
+            away_team_name = excluded.away_team_name,
+            home_q1 = excluded.home_q1,
+            home_q2 = excluded.home_q2,
+            home_q3 = excluded.home_q3,
+            home_q4 = excluded.home_q4,
+            home_ot = excluded.home_ot,
+            home_total = excluded.home_total,
+            away_q1 = excluded.away_q1,
+            away_q2 = excluded.away_q2,
+            away_q3 = excluded.away_q3,
+            away_q4 = excluded.away_q4,
+            away_ot = excluded.away_ot,
+            away_total = excluded.away_total,
+            updated_at = excluded.updated_at
+        """,
+        (
+            game.get("game_id"),
+            game.get("league_id"),
+            game.get("league_name"),
+            game.get("country"),
+            game.get("season"),
+            game.get("game_date"),
+            game.get("status_short"),
+            game.get("status_long"),
+            game.get("home_team_id"),
+            game.get("home_team_name"),
+            game.get("away_team_id"),
+            game.get("away_team_name"),
+            game.get("home_q1"),
+            game.get("home_q2"),
+            game.get("home_q3"),
+            game.get("home_q4"),
+            game.get("home_ot"),
+            game.get("home_total"),
+            game.get("away_q1"),
+            game.get("away_q2"),
+            game.get("away_q3"),
+            game.get("away_q4"),
+            game.get("away_ot"),
+            game.get("away_total"),
+            game.get("updated_at"),
+        ),
+    )
+
+    if own_conn:
+        conn.commit()
+        conn.close()
