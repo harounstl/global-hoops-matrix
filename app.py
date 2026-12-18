@@ -1,16 +1,134 @@
-# ... top imports and setup ...
-app = FastAPI(...)
-
-# ... your existing @app.get / @app.post routes ...
-
 import csv
 import io
-from fastapi.responses import StreamingResponse
-from db import get_conn
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from db import get_conn, init_db
+from engine import compute_predictions, get_match_detail
+from fetcher import sync_all
+
+app = FastAPI(title="Global Hoops Matrix")
+
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
+
+if STATIC_DIR.exists():
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+@app.on_event("startup")
+def on_startup():
+    init_db()
+    conn = get_conn()
+    count = conn.execute("SELECT COUNT(*) AS cnt FROM games").fetchone()["cnt"]
+    conn.close()
+    if count == 0:
+        try:
+            sync_all()
+        except Exception as exc:
+            print(f"Initial sync skipped/failed on startup: {exc}")
+    else:
+        compute_predictions()
+
+
+@app.get("/")
+def serve_index():
+    index_file = BASE_DIR / "index.html"
+    if not index_file.exists():
+        raise HTTPException(status_code=404, detail="index.html not found")
+    return FileResponse(str(index_file))
+
+
+@app.get("/api/live")
+def api_live():
+    init_db()
+    conn = get_conn()
+    rows = conn.execute(
+        """
+        SELECT * FROM games
+        WHERE status_short != 'FT'
+        ORDER BY game_date ASC
+        """
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+@app.get("/api/predictions")
+def api_predictions(
+    tier: str = Query(default="OVERALL"),
+    sort: str = Query(default="overall"),
+    q: str = Query(default=""),
+):
+    init_db()
+    conn = get_conn()
+    rows = conn.execute("SELECT * FROM predictions").fetchall()
+    conn.close()
+
+    items = [dict(r) for r in rows]
+    tier_upper = (tier or "OVERALL").upper()
+    if tier_upper == "TOP_5":
+        items = items[:5]
+    elif tier_upper == "TOP_10":
+        items = items[:10]
+
+    query_str = (q or "").strip().lower()
+    if query_str:
+        items = [
+            it for it in items
+            if query_str in (it.get("home_team") or "").lower()
+            or query_str in (it.get("away_team") or "").lower()
+            or query_str in (it.get("league_name") or "").lower()
+            or query_str in (it.get("country") or "").lower()
+        ]
+
+    sort_key = (sort or "overall").lower()
+    if sort_key == "h1":
+        items.sort(key=lambda x: x.get("h1_conf") or 0, reverse=True)
+    elif sort_key == "ft":
+        items.sort(key=lambda x: x.get("ft_conf") or 0, reverse=True)
+    else:
+        items.sort(key=lambda x: x.get("overall_conf") or 0, reverse=True)
+
+    return items
+
+
+@app.get("/api/match/{game_id}")
+def api_match_detail(game_id: int):
+    detail = get_match_detail(game_id)
+    if not detail:
+        raise HTTPException(status_code=404, detail="Match not found")
+    return detail
+
+
+@app.post("/api/sync")
+def api_sync():
+    try:
+        summary = sync_all()
+        preds = compute_predictions()
+        return {"status": "ok", "sync": summary, "predictions_count": len(preds)}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.get("/api/ledger")
+def api_ledger(limit: int = Query(default=100, ge=1, le=500)):
+    init_db()
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT * FROM prediction_ledger ORDER BY captured_at DESC LIMIT ?",
+        (limit,),
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
 
 
 @app.get("/api/export-ledger")
 def export_ledger():
+    init_db()
     conn = get_conn()
     rows = conn.execute("SELECT * FROM prediction_ledger ORDER BY game_date DESC").fetchall()
     conn.close()
