@@ -16,6 +16,9 @@ HOME_ADV_H1 = 1.4
 PREMATCH_BASE_PTS = 80.0
 PREMATCH_BASE_STD = 11.5
 MIN_HISTORY_MATCHES = 4
+SEED_INDEX_CAP = 12.0
+SEED_PROB_MIN = 15
+SEED_PROB_MAX = 82
 
 
 def _now_iso() -> str:
@@ -181,6 +184,22 @@ def _team_prior_offset(team_name: str, scale: float = 2.5) -> float:
     return round(norm * scale, 2)
 
 
+def _clamp_seeded_probs(p_1: int, p_x: int, p_2: int):
+    rem = max(0, 100 - p_x)
+    c_1 = max(SEED_PROB_MIN, min(SEED_PROB_MAX, int(p_1)))
+    c_2 = max(SEED_PROB_MIN, min(SEED_PROB_MAX, int(p_2)))
+    total = c_1 + c_2
+    if total != rem and total > 0:
+        c_1 = int(round((c_1 / total) * rem))
+        c_2 = max(1, rem - c_1)
+        diff = rem - (c_1 + c_2)
+        if c_1 >= c_2:
+            c_1 += diff
+        else:
+            c_2 += diff
+    return c_1, p_x, c_2
+
+
 def _over_confidence(projected_total: float, line: float, std_val: float, sample_n: int, scale: float) -> float:
     cushion_edge = max(0.0, projected_total - line)
     base = 52.0 + (cushion_edge / max(std_val, 2.0)) * scale
@@ -313,6 +332,15 @@ def _seeded_prematch_metrics(conn, game_row, h8: dict, a8: dict, h2h: dict):
         ft_a_proj,
         h2h,
     )
+    metrics["matrix_index"] = round(
+        max(-SEED_INDEX_CAP, min(SEED_INDEX_CAP, metrics["matrix_index"])),
+        2,
+    )
+    p_1, p_x, p_2 = _clamp_seeded_probs(metrics["prob_1"], metrics["prob_x"], metrics["prob_2"])
+    metrics["prob_1"] = p_1
+    metrics["prob_x"] = p_x
+    metrics["prob_2"] = p_2
+
     ft_total = ft_h_proj + ft_a_proj
     ft_line = _over_line(ft_total, cushion=2.5)
     h1_total = round(ft_total * 0.48, 1)
