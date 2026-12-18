@@ -20,6 +20,10 @@ if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
+def _is_blocked_remark(remark: str | None) -> bool:
+    return (remark or "").strip().upper().startswith("BLOCKED[")
+
+
 @app.on_event("startup")
 def on_startup():
     init_db()
@@ -70,6 +74,10 @@ def api_predictions(
     init_db()
     conn = get_conn()
     rows = conn.execute("SELECT * FROM predictions").fetchall()
+    ledger_remarks = {
+        r["game_id"]: r["remarks"]
+        for r in conn.execute("SELECT game_id, remarks FROM prediction_ledger").fetchall()
+    }
     conn.close()
 
     items = []
@@ -77,6 +85,10 @@ def api_predictions(
         item = dict(r)
         if is_women_fixture(item.get("league_name"), item.get("home_team"), item.get("away_team")):
             continue
+        remark = ledger_remarks.get(item.get("game_id"), "")
+        if _is_blocked_remark(remark):
+            continue
+        item["remarks"] = remark
         item["home_potential_ft_over"] = compute_side_potential_ft_over(
             item.get("ft_line"), item.get("matrix_index"), item.get("prob_1"), item.get("prob_2"), True
         )
@@ -129,8 +141,32 @@ def api_sync():
         raise HTTPException(status_code=500, detail=str(exc))
 
 
+@app.get("/api/ledger")
+def api_ledger(
+    limit: int = Query(default=100, ge=1, le=500),
+    include_blocked: bool = Query(default=False),
+):
+    init_db()
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT * FROM prediction_ledger ORDER BY captured_at DESC LIMIT ?",
+        (limit,),
+    ).fetchall()
+    conn.close()
+
+    out = []
+    for r in rows:
+        row = dict(r)
+        if is_women_fixture(row.get("league_name"), row.get("home_team"), row.get("away_team")):
+            continue
+        if not include_blocked and _is_blocked_remark(row.get("remarks")):
+            continue
+        out.append(row)
+    return out
+
+
 @app.get("/api/export-ledger")
-def export_ledger():
+def export_ledger(include_blocked: bool = Query(default=False)):
     init_db()
     conn = get_conn()
     rows = conn.execute("SELECT * FROM prediction_ledger ORDER BY game_date DESC").fetchall()
@@ -151,13 +187,16 @@ def export_ledger():
         row = dict(r)
         if is_women_fixture(row.get("league_name"), row.get("home_team"), row.get("away_team")):
             continue
+        remark = row.get("remarks") or ""
+        if not include_blocked and _is_blocked_remark(remark):
+            continue
         row["HOME POTENTIAL FT OVER"] = row.get("home_potential_ft_over") or compute_side_potential_ft_over(
             row.get("ft_line"), row.get("matrix_index"), row.get("prob_1"), row.get("prob_2"), True
         )
         row["AWAY POTENTIAL FT OVER"] = row.get("away_potential_ft_over") or compute_side_potential_ft_over(
             row.get("ft_line"), row.get("matrix_index"), row.get("prob_2"), row.get("prob_1"), False
         )
-        row["REMARKS"] = row.get("remarks") or ""
+        row["REMARKS"] = remark
         writer.writerow(row)
 
     output.seek(0)
